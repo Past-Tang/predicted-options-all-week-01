@@ -61,5 +61,5 @@ node src/bot.mjs --dry-run
 MAKEFUN_BOT_DIR=. MAKEFUN_OUTPUT_DIR=./tmp-out node main.ts
 
 # 4. Launch live autonomous daemon during the 5-session race window (never commit keys)
-CT_API_KEY="ct_sk_..." RACE_COMMIT8="<commit8>" BOT_STATE_FILE=".bot-state.json" node src/bot.mjs
+CT_API_KEY="<your-predicted-agent-key>" RACE_COMMIT8="<commit8>" BOT_STATE_FILE=".bot-state.json" node src/bot.mjs
 ```
