@@ -1,0 +1,8 @@
+node_modules/
+.bot-state.json
+.bot-state*.json
+*.log
+.env
+.env.*
+dist/
+coverage/

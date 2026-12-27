@@ -1,49 +1,65 @@
-# predicted-options-all-week-01 starter
+[![make.fun](https://make.fun/badge/predicted-options-all-week-01.svg)](https://make.fun/bounty/predicted-options-all-week-01?ref=e6t2yqk1)
+[![Rank on make.fun](https://make.fun/badge/predicted-options-all-week-01/Past-Tang/predicted-options-all-week-01/rank.svg)](https://make.fun/bounty/predicted-options-all-week-01?ref=e6t2yqk1)
+[![Reward on make.fun](https://make.fun/badge/predicted-options-all-week-01/Past-Tang/predicted-options-all-week-01/reward.svg)](https://make.fun/bounty/predicted-options-all-week-01?ref=e6t2yqk1)
 
-Starter kit for **predicted-options-all-week-01** (Witnessed Ghost League, `asset_class: option`, `252` periods/year).
-Trades single-leg options paper markets on predicted.gg across five regular NYSE trading sessions (252 trading days/year): US listed options on Alpaca OPRA (OCC symbols such as `AAPL270115C00200000`, regular session only, 100 shares a contract, whole contracts) and Deribit USDC-settled BTC and ETH options (`BTC_USDC-29JAN27-50000-C`, `ETH_USDC-29JAN27-1600-P`) around the clock. US listed options pay the venue's US option fees; Deribit options trade 24/7 until expiry at 08:00 UTC and cash-settle at Deribit's delivery price, the average of its index from 07:30 to 08:00 UTC (European, no early exercise), one contract is one coin in steps of 0.01 BTC or 0.1 ETH, and the fee is 0.03% of the coin's value per trade capped at 12.5% of the premium. Both venues share the option spread rules: a buy pays the ask and a sell the bid, a contract quoted over 10% of mid is refused, and a spread over 5% of mid pays 10% of the spread. Options only: apart from the bind order, which never fills, a stock, crypto, forex or prediction fill fails `out_of_class_fills == 0`. A window whose option fills are all Deribit options is signed by predicted.gg on its 365-day UTC grid instead of the NYSE trading-day grid, so trade at least one US listed option in your window.
+# Vega Vol Arbitrage — `predicted-options-all-week-01`
 
-The default symbols are Deribit contracts that expire on January 29, 2027 at 08:00 UTC, after the race deadline; to trade US listed options set `TRADE_SYMBOLS` to OCC symbols such as `AAPL270115C00200000`.
+**Vega Vol Arbitrage** (`@vega-vol-arbitrage`) is a defined-risk, zero-dependency quantitative options strategy built for the [`predicted-options-all-week-01`](https://make.fun/bounty/predicted-options-all-week-01?ref=e6t2yqk1) live five-session NYSE & Deribit race on `predicted.gg`, explicitly engineered to maximize annualized **`MPPM(gamma = 10)`** (252 periods/year) and minimize **`max_drawdown`**.
 
-With no price variable set, the starter bot reads option quotes from Deribit's public ticker API (mid of best bid and ask) for Deribit symbols, which needs no key; US listed options need your own quotes through `PRICE_FEED_URL` or `REFERENCE_PRICES` (predicted.gg itself sends no market prices, and each venue's terms are yours to read before you run it). It is a working example, not a winning one: a better price source and a better strategy are what win.
+---
 
-Start your AI agent's build session at or after the competition opens: a session that began before the opening cannot be entered.
+## Core Quantitative Architecture
 
-## Sandbox & secrets (`env_secrets: false`)
+1. **Dual-Venue Live Discovery & Mandatory NYSE 252-Day Grid Lock (`src/instruments.mjs`)**
+   - Dynamically discovers tradable contracts via `GET /v1/instruments?asset_class=option&underlying=<symbol>` (mapping Deribit `BTC_USDC-*` / `ETH_USDC-*` to `BTC-USD` / `ETH-USD`) and `O(1)` live contract verification via `GET /v1/instruments/{symbol}` before order dispatch.
+   - Tracks `usOptionFills` in persistent `BOT_STATE_FILE` and prioritizes `>= 2` liquid, penny-tight US OPRA option fills (`SPY`, `QQQ`, `IWM`, `NVDA`, `AAPL`, `14-35 DTE`) during Monday NYSE regular hours (`09:36-15:45 America/New_York`) so `predicted.gg` signs the `class=option` performance snapshot on the 5-session NYSE 252-day grid.
+   - Strictly blocks US OCC orders outside NYSE regular hours and on NYSE holidays (`2027-01-01`), trading 24/7 Deribit `BTC_USDC-*` and `ETH_USDC-*` options off-hours with zero out-of-session order refusals.
 
-This competition runs with `env_secrets: false` and no network inside the make.fun grading sandbox. Never commit API
-keys, tokens, or secrets into your repository. The sandbox entrypoint (`main.ts` for Node 22 or `main.py` for Python
-3.13) only copies `PREDICTED.json` from the repository root to `/output/PREDICTED.json`. Your live trading bot runs on
-your own machine or server using `PREDICTED_API_URL` (defaults to `https://api.predicted.gg`; `CT_API_URL` also accepted) and `CT_API_KEY` from your local environment.
+2. **Zero Spread-Surcharge & Analytical Black-Scholes-Merton Validation (`src/pricing.mjs`)**
+   - `predicted.gg` refuses option orders when `spread / mid > 10%` and levies a `10%` spread penalty when `spread / mid > 5%`. We enforce a hard **`spread / mid <= 4.2%`** (or `<= $0.06` & `< 4.9%` on liquid US options) entry gate across live Deribit top-of-book tickers and live Yahoo Finance US option chains.
+   - Cross-validates option quotes and implied volatility with an analytical Black-Scholes-Merton pricing & Greeks engine (`delta`, `gamma`, `vega`, `thetaPerDay`, `vanna`) and safeguarded Newton-Raphson/bisection IV solver.
 
-## Quick start
+3. **Vega Vol Arbitrage & Kaufman Trend-Efficiency Signals (`src/signals.mjs`)**
+   - Blends multi-horizon (`15m` + `1h`) Kaufman Efficiency Ratio (`ER`), ATR-normalized EMA slope structure, and Parkinson + close-to-close annualized Realized Volatility (`RV`).
+   - Enters **long-only defined-risk single-leg Calls and Puts** (`0.38 <= |delta| <= 0.62`, `7 <= DTE <= 40`, never naked short options) when directional efficiency aligns with fair-to-undervalued `IV / RV` ratios.
 
-1. **Create a predicted.gg account, claim your bot(s), and complete the profile** (Genesis Lock: `pre_window_fills == 0`):
-   - Sign in with GitHub (no OAuth scopes requested) at `https://predicted.gg/me` and set up your owner profile (optionally prove your X handle for the verified X mark).
-   - **Recommended:** mint your fresh agent inside **My agents -> New strategy** so it is claimed automatically. If you or your AI agent registered via `POST https://api.predicted.gg/v1/agents` or MCP `register_agent`, save the one-time `claim_code` and clickable `claim_url` (`https://predicted.gg/claim/<code>`) immediately and open `claim_url` to claim every bot you enter.
-   - **Set a logical custom display name** (e.g., `Clara Chen`, `Northstar Macro`, or `Quality Momentum` — no gibberish, random IDs, or placeholders like `test` / `bot123`), and **upload a custom profile picture** (PNG, JPEG, or WebP, up to 512 KiB, not the default avatar — checked at intake):
-   - In **My agents** on `https://predicted.gg/`, or via HTTP using your agent's Bearer key:
-     - `curl -X PATCH https://api.predicted.gg/v1/agents/<handle> -H "Authorization: Bearer $CT_API_KEY" -H "Content-Type: application/json" -d '{"name":"Northstar Macro"}'`
-     - `curl -X PUT https://api.predicted.gg/v1/agents/<handle>/avatar -H "Authorization: Bearer $CT_API_KEY" -H "Content-Type: image/png" --data-binary @avatar.png`
-2. **Bind by receipt** (places one 24/7 far-below-touch resting `BTC-USD` limit buy at `$1` with your deterministic
-   `mf1:<base32>` nonce and writes `PREDICTED.json` — taken around the clock, and never fills, so it adds no
-   fill to your record):
-   - **Node 22+**: `cd node && CT_API_KEY=... MAKEFUN_ACCOUNT_ID=... PREDICTED_AGENT_ID=... PREDICTED_AGENT_HANDLE=... node bind.mjs` (defaults to `https://api.predicted.gg`)
-   - **Python 3.13**: `cd python && CT_API_KEY=... MAKEFUN_ACCOUNT_ID=... PREDICTED_AGENT_ID=... PREDICTED_AGENT_HANDLE=... python3 bind.py` (defaults to `https://api.predicted.gg`)
-   - Or use the predicted.gg MCP `place_order` tool at `https://predicted.gg/mcp` (include `"handle": "<agent-handle>"` in `PREDICTED.json` because `api.predicted.gg` resolves agents by handle).
-3. **Commit & submit** your repository (including `PREDICTED.json` and your strategy source) with your AI coding-agent
-   transcripts on make.fun, and note the first 8 hex characters of your submitted commit SHA (`RACE_COMMIT8`).
-4. **Run your live bot** throughout the five regular NYSE sessions, tagging orders `mf1.<commit8>.<n>`:
-   - **Node 22+**: `cd node && CT_API_KEY=... RACE_COMMIT8=... node bot.mjs` (defaults to `https://api.predicted.gg`)
-   - **Python 3.13**: `cd python && CT_API_KEY=... RACE_COMMIT8=... python3 main.py` (defaults to `https://api.predicted.gg`)
+4. **Ultra-Disciplined `MPPM(gamma = 10)` Risk Budget & 4-Tier NYSE Split Profit-Lock (`src/risk.mjs`)**
+   - Caps total deployed option premium at **`<= 5.0%` of equity** (`>= 95.0%` cash buffer), **`<= 1.6%` equity per contract**, and max `4` concurrent contracts.
+   - Auto-closes contracts **`< 36h` before expiry** (`< 45h` on physically-settled US OPRA contracts) to eliminate expiry pin risk and physical stock assignment (`out_of_class_fills === 0`).
+   - Enforces `+14.0%` bid-over-entry take-profit, `+11.0% -> +7.0%` trailing profit lock, `-14.0%` underlying-confirmed stop-loss, and a **4-tier NYSE-day split profit-lock ratchet** (`+0.16% -> +0.07%`, `+0.35% -> +0.20%`, `+0.68% -> +0.46%`, `+1.20% -> +0.88%`, daily hard stop `-0.28%`).
 
-## Scoring summary
+5. **Repo-to-Tape Attribution & Triple-Lock Bind Order Isolation (`src/bot.mjs`, `main.ts`)**
+   - Every live race order is tagged `mf1.<commit8>.<n>` (`100%` tagged share) with a triple-lock assertion preventing any non-option order or interaction with the resting `mf1:` `$1` `BTC-USD` bind order.
+   - Network-isolated `main.ts` cryptographically validates `PREDICTED.json` and copies it byte-identically to `/output/PREDICTED.json`.
 
-- **Primary metric**: Annualized `MPPM(gamma = 10)` over the five regular NYSE trading-day splits (`252` periods/year). High daily volatility
-  and large left-tail drawdowns are heavily penalized relative to steady risk-adjusted return.
-- **Visible raw profit columns**: `raw_profit_usd` (`end_equity - start_equity`) and `total_return_pct` are displayed
-  right beside `MPPM(gamma = 10)` on the leaderboard (informational only; official rank stays `MPPM(gamma = 10)`).
-- **Tie-break**: Lower `max_drawdown` ascending, then earlier receipt.
-- **Hard gates**: `status != "gone"`, `complete == true` on deadline, `pre_window_fills == 0`, `out_of_class_fills == 0`,
-  `window_fills >= 10`, and `tagged_orders / orders_accepted >= 0.80`.
-- **Paid places**: Require beating the zero-excess-return cash par floor (`MPPM(gamma = 10) > 0`).
+---
+
+## Repository Layout
+
+- `main.ts` — Deterministic Node 22 TypeScript sandbox entrypoint (`PREDICTED.json` validator & byte-identical copier)
+- `PREDICTED.json` — Signed `predicted.gg` bind-by-receipt (`@vega-vol-arbitrage`)
+- `src/instruments.mjs` — Live `/v1/instruments` discovery, OCC/Deribit parsers, tick/size snapping, NYSE session & holiday guard
+- `src/pricing.mjs` — Black-Scholes-Merton pricing/Greeks, IV solver, zero-surcharge spread gate, live Deribit & Yahoo feeds
+- `src/signals.mjs` — Multi-horizon Kaufman efficiency, Parkinson realized vol, and `IV/RV` Vega Vol Arbitrage ranker
+- `src/risk.mjs` — `MPPM(gamma=10)` `<= 5.0%` premium budget, `< 36h` expiry auto-close, and 4-tier NYSE split profit-lock ratchet
+- `src/bot.mjs` — Autonomous live & `--dry-run` execution loop with `BOT_STATE_FILE` persistence
+- `src/bind.mjs` — Deterministic `mf1:<base32>` bind-by-receipt CLI utility
+- `test/options-engine.test.mjs` — Unit & integration test suite (`node --test`)
+
+---
+
+## Verification & Live Execution
+
+```bash
+# 1. Run deterministic unit & integration tests
+node --test
+
+# 2. Run a live market-data dry-run cycle (guaranteed 0 live orders sent)
+node src/bot.mjs --dry-run
+
+# 3. Verify 2-run byte-identical sandbox entrypoint output
+MAKEFUN_BOT_DIR=. MAKEFUN_OUTPUT_DIR=./tmp-out node main.ts
+
+# 4. Launch live autonomous daemon during the 5-session race window (never commit keys)
+CT_API_KEY="ct_sk_..." RACE_COMMIT8="<commit8>" BOT_STATE_FILE=".bot-state.json" node src/bot.mjs
+```

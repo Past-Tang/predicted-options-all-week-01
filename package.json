@@ -1,0 +1,17 @@
+{
+  "name": "vega-vol-arbitrage",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Vega Vol Arbitrage — Defined-risk US OPRA & Deribit USDC options strategy optimized for MPPM(gamma=10) on predicted.gg",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "sandbox": "node main.ts",
+    "bind": "node src/bind.mjs",
+    "bot": "node src/bot.mjs",
+    "dry-run": "node src/bot.mjs --dry-run --once",
+    "test": "node --test test/options-engine.test.mjs"
+  }
+}
