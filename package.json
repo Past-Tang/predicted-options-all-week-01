@@ -1,8 +1,8 @@
 {
-  "name": "vega-vol-arbitrage",
-  "version": "1.0.0",
+  "name": "vega-surface-quant",
+  "version": "2.0.0",
   "private": true,
-  "description": "Vega Vol Arbitrage — Defined-risk US OPRA & Deribit USDC options strategy optimized for MPPM(gamma=10) on predicted.gg",
+  "description": "Vega Surface Quant v2 — Microstructure & round-trip friction-hardened US OPRA & Deribit USDC options strategy optimized for MPPM(gamma=10)",
   "type": "module",
   "engines": {
     "node": ">=22.18.0"

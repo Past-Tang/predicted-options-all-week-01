@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const COMPETITION_SLUG = 'predicted-options-all-week-01';
+const DEFAULT_EXPECTED_HANDLE = 'vega-surface-quant';
 const MAX_BIND_FILE_BYTES = 16_384;
 const BASE32_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
 const HANDLE_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -81,6 +82,7 @@ export function computePredictedBindNonce(
 export function validatePredictedBindBytes(
   rawBytes: Buffer,
   expectedAccountId?: string,
+  expectedHandle: string = process.env.EXPECTED_PREDICTED_HANDLE?.trim() || DEFAULT_EXPECTED_HANDLE,
 ): PredictedBindDocument {
   if (rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_BIND_FILE_BYTES) {
     throw new Error(
@@ -100,6 +102,9 @@ export function validatePredictedBindBytes(
   }
   if (typeof doc.handle !== 'string' || !HANDLE_RE.test(doc.handle)) {
     throw new Error(`Invalid or placeholder predicted.gg handle: ${String(doc.handle)}`);
+  }
+  if (expectedHandle && doc.handle !== expectedHandle) {
+    throw new Error(`Bound handle mismatch: expected "${expectedHandle}", got "${doc.handle}"`);
   }
 
   const { order, receipt } = doc;

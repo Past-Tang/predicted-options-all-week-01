@@ -5,8 +5,12 @@ const SQRT_2PI = Math.sqrt(2 * Math.PI);
 const DEFAULT_DERIBIT_PUBLIC_URL = 'https://www.deribit.com/api/v2/public';
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
 
-// Hard zero-surcharge spread gate: RULES.txt charges 10% surcharge above 5% spread/mid and refuses >10%.
-export const MAX_ENTRY_SPREAD_RATIO = 0.042; // <= 4.2% of mid
+// Hard zero-surcharge & round-trip friction caps:
+// - Deribit: ((ask - bid) + 2 * min(0.0003 * underlyingPrice, 0.125 * ask)) / ask <= 0.030 (3.0%)
+// - US OPRA: ((ask - bid) + 2 * perShareOneWayFee) / ask <= 0.025 (2.5%)
+export const MAX_ENTRY_SPREAD_RATIO = 0.042; // <= 4.2% of mid (zero >5% spread surcharge)
+export const MAX_DERIBIT_ROUND_TRIP_COST_FRAC = 0.030; // <= 3.0% total spread + 2x coin fee
+export const MAX_US_ROUND_TRIP_COST_FRAC = 0.025; // <= 2.5% total spread + 2x US option fee
 export const MAX_US_TIGHT_DOLLAR_SPREAD = 0.06; // <= $0.06 on liquid US options (still capped below 4.9% of mid)
 export const MAX_EXIT_SPREAD_RATIO = 0.096; // predicted.gg accepts up to 10% (or <= $0.10)
 
@@ -42,6 +46,30 @@ export function estimateOptionFeeUsd({ venue, spot, optionPrice, qty }) {
   const baseFee = 0.0003 * s * q;
   const capFee = 0.125 * p * q;
   return Math.min(baseFee, capFee);
+}
+
+/**
+ * Compute exact round-trip friction fraction (full ask-bid spread + 2x venue execution fee) / ask:
+ * - Deribit: ((ask - bid) + 2 * Math.min(0.0003 * underlyingPrice, 0.125 * ask)) / ask  (require <= 0.030)
+ * - US OPRA: ((ask - bid) + 2 * perShareOneWayFee) / ask                                (require <= 0.025)
+ */
+export function computeRoundTripCostFrac({ venue, bid, ask, underlyingPrice, qty = 1 }) {
+  const b = Number(bid);
+  const a = Number(ask);
+  if (!Number.isFinite(b) || !Number.isFinite(a) || !(b > 0) || !(a >= b)) {
+    return Infinity;
+  }
+  const spread = a - b;
+  if (venue === 'DERIBIT') {
+    const spot = Number(underlyingPrice);
+    if (!Number.isFinite(spot) || !(spot > 0)) return Infinity;
+    const oneWayCoinFee = Math.min(0.0003 * spot, 0.125 * a);
+    return (spread + 2 * oneWayCoinFee) / a;
+  }
+  const contracts = Math.max(1, Math.round(Number(qty) || 1));
+  const perContractFeeUsd = Math.max(1.0, 0.65 * contracts) / contracts + 0.06;
+  const perShareFeeUsd = perContractFeeUsd / 100;
+  return (spread + 2 * perShareFeeUsd) / a;
 }
 
 export function normPdf(x) {
@@ -483,7 +511,7 @@ export class YahooOptionChainClient {
     return { cookie: this.cookie, crumb: this.crumb };
   }
 
-  async fetchOptionChain(underlying, { minDte = 12, maxDte = 38, nowMs = Date.now() } = {}) {
+  async fetchOptionChain(underlying, { minDte = 10, maxDte = 35, nowMs = Date.now() } = {}) {
     let session = await this.ensureSession(false);
     const hosts = ['https://query2.finance.yahoo.com', 'https://query1.finance.yahoo.com'];
     const fetchUrl = async (dateEpoch = null) => {
@@ -524,7 +552,13 @@ export class YahooOptionChainClient {
         const dte = (ep + 21 * 3600 - nowSec) / 86_400;
         return dte >= minDte && dte <= maxDte;
       })
-      .slice(0, 2); // Top 2 liquid expirations in our 14-35 DTE sweet spot
+      .sort((a, b) => {
+        // Prioritize ultra-liquid Friday weekly/monthly OPEX expirations first
+        const aFri = new Date(a * 1000).getUTCDay() === 5 ? 0 : 1;
+        const bFri = new Date(b * 1000).getUTCDay() === 5 ? 0 : 1;
+        return aFri !== bFri ? aFri - bFri : a - b;
+      })
+      .slice(0, 4);
 
     const optionPages = [];
     if (targetExpiries.length === 0 && rootRes.options?.[0]) {

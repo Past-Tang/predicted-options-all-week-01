@@ -23,6 +23,7 @@ import {
 } from '../src/instruments.mjs';
 import {
   blackScholesGreeks,
+  computeRoundTripCostFrac,
   dividendYieldForUnderlying,
   estimateOptionFeeUsd,
   evaluateSpreadGate,
@@ -67,7 +68,7 @@ test('main.ts validates PREDICTED.json bind receipt and produces byte-identical 
   const repoDir = resolve('.');
   const rawPredicted = readFileSync(join(repoDir, 'PREDICTED.json'));
   const doc = validatePredictedBindBytes(rawPredicted, '01a26057-3570-7341-bba7-db4fc684b2f8');
-  assert.equal(doc.handle, 'vega-vol-arbitrage');
+  assert.equal(doc.handle, 'vega-surface-quant');
   assert.equal(doc.order.symbol, 'BTC-USD');
   assert.equal(doc.order.limit_price, '1');
   assert.equal(doc.order.filled_qty, '0');
@@ -169,53 +170,141 @@ test('Black-Scholes-Merton pricing, put-call parity, IV solver round-trip, and 4
   assert.equal(evaluateSpreadGate({ bid: 5.14, ask: 5.20, venue: 'ALPACA_OPRA' }).ok, true);
 });
 
-test('MPPM(gamma=10) budget caps (<=5.0% total, <=1.6% contract), 4-tier ratchet, and <36h expiry close', () => {
-  // Verify 4-tier NYSE split profit-lock ratchet: peak +0.40% locks +0.20% floor
-  let split = evaluateNyseDaySplitRisk({ nyseSplitKey: '2026-12-28', currentEquity: 100_000 });
-  split = evaluateNyseDaySplitRisk({
+test('v2 microstructure: round-trip friction filter, off-NYSE Deribit cap, no ask-to-bid dumps, and two-stage shield', () => {
+  // 1. Round-trip friction filter rejects OTM Deribit coin-fee traps (> 3.0%) and accepts tight ATM Deribit & US SPY/QQQ
+  const otmEthTrap = computeRoundTripCostFrac({
+    venue: 'DERIBIT',
+    bid: 70.0,
+    ask: 72.7,
+    underlyingPrice: 1650,
+  });
+  assert.ok(otmEthTrap > 0.030); // ~5.08% > 3.0% -> rejected!
+
+  const atmBtcClean = computeRoundTripCostFrac({
+    venue: 'DERIBIT',
+    bid: 2380,
+    ask: 2405,
+    underlyingPrice: 50_000,
+  });
+  assert.ok(atmBtcClean <= 0.030); // ~2.28% <= 3.0% -> accepted!
+
+  const spyTight = computeRoundTripCostFrac({
+    venue: 'ALPACA_OPRA',
+    bid: 8.96,
+    ask: 9.00,
+    underlyingPrice: 740,
+    qty: 2,
+  });
+  assert.ok(spyTight <= 0.025); // ~0.60% <= 2.5% -> accepted!
+
+  // 2. Two-stage NYSE split shield:
+  // Stage 1 (-0.25% mark equity, -0.04% true mid): pauses normal entries WITHOUT market-dumping,
+  // and allows mandatory first 2 US SPY/QQQ grid-lock fills once NYSE opens!
+  let split = evaluateNyseDaySplitRisk({ nyseSplitKey: '2026-12-28', currentEquity: 100_000, trueMidEquity: 100_000 });
+  const stage1 = evaluateNyseDaySplitRisk({
     nyseSplitKey: '2026-12-28',
-    currentEquity: 100_400, // +0.40% -> activates Tier 2 (+0.35% -> lock +0.20%)
+    currentEquity: 99_750, // -0.25% mark-at-bid
+    trueMidEquity: 99_960, // -0.04% true mid
+    nyseEntryOpen: true,
+    usOptionFills: 0,
     dayState: split.dayState,
   });
-  assert.equal(split.haltNewEntries, false);
-  assert.equal(split.lockedFloor, 0.0020);
+  assert.equal(stage1.flattenPositions, false);
+  assert.equal(stage1.haltNewEntries, true);
+  assert.equal(stage1.allowMandatoryUsGridEntries, true);
 
-  const pulledBack = evaluateNyseDaySplitRisk({
+  // Stage 2 (-0.50% true mid drawdown): triggers emergency portfolio flatten
+  const stage2 = evaluateNyseDaySplitRisk({
     nyseSplitKey: '2026-12-28',
-    currentEquity: 100_190, // +0.19% <= +0.20% locked floor -> triggers profit-lock shield!
-    dayState: split.dayState,
+    currentEquity: 99_400,
+    trueMidEquity: 99_490, // -0.51% <= -0.48%
+    nyseEntryOpen: true,
+    usOptionFills: 0,
+    dayState: stage1.dayState,
   });
-  assert.equal(pulledBack.haltNewEntries, true);
-  assert.equal(pulledBack.flattenPositions, true);
+  assert.equal(stage2.flattenPositions, true);
 
-  // Pre-expiry < 36h auto-close check
-  const nowMs = Date.UTC(2027, 0, 14, 0, 0, 0);
-  const expiringDeribit = parseDeribitSymbol('BTC_USDC-15JAN27-50000-C'); // expires Jan 15 08:00 UTC (32h left < 36h)
+  // 4-tier green realizable profit-lock ratchet: peak +0.40% locks +0.20% floor
+  let greenSplit = evaluateNyseDaySplitRisk({ nyseSplitKey: '2026-12-29', currentEquity: 100_000 });
+  greenSplit = evaluateNyseDaySplitRisk({
+    nyseSplitKey: '2026-12-29',
+    currentEquity: 100_400,
+    dayState: greenSplit.dayState,
+  });
+  assert.equal(greenSplit.flattenPositions, false);
+  const lockedGreen = evaluateNyseDaySplitRisk({
+    nyseSplitKey: '2026-12-29',
+    currentEquity: 100_190,
+    dayState: greenSplit.dayState,
+  });
+  assert.equal(lockedGreen.flattenPositions, true);
+
+  // 3. Position exits: NEVER market-dump freshly opened option on ask-to-bid spread; < 48h expiry closes cleanly
+  const openNowMs = Date.UTC(2027, 0, 5, 15, 0, 0);
+  const activeDeribit = parseDeribitSymbol('BTC_USDC-29JAN27-50000-C');
+  const freshHold = evaluatePositionExit({
+    contract: activeDeribit,
+    position: { qty: 0.4, avgEntryPrice: 2405 },
+    posMeta: { entryAsk: 2405, entryMid: 2392.5, entrySpot: 50_000, entryAtr: 0.008, openedAtMs: openNowMs - 5 * 60_000 },
+    quote: { bid: 2360, ask: 2395, underlyingPrice: 49_960 }, // bid is -1.87% below entryAsk, held 5m
+    nowMs: openNowMs,
+  });
+  assert.equal(freshHold.shouldExit, false);
+
+  // Realizable take-profit fires when bid >= entryAsk * 1.10
+  const realizableTp = evaluatePositionExit({
+    contract: activeDeribit,
+    position: { qty: 0.4, avgEntryPrice: 2405 },
+    posMeta: { entryAsk: 2405, entryMid: 2392.5, openedAtMs: openNowMs - 25 * 60_000 },
+    quote: { bid: 2650, ask: 2680, underlyingPrice: 50_600 },
+    nowMs: openNowMs,
+  });
+  assert.equal(realizableTp.shouldExit, true);
+  assert.match(realizableTp.reason, /realizable_take_profit/);
+
+  // Pre-expiry < 48h auto-close check (44h remaining < 48h cutoff)
+  const preExpMs = Date.UTC(2027, 0, 13, 12, 0, 0);
+  const expiringDeribit = parseDeribitSymbol('BTC_USDC-15JAN27-50000-C'); // expires Jan 15 08:00 UTC (44h left)
   const exitRes = evaluatePositionExit({
     contract: expiringDeribit,
-    position: { qty: 0.5, avgEntryPrice: 1200 },
+    position: { qty: 0.4, avgEntryPrice: 1200 },
+    posMeta: { entryAsk: 1200, entryMid: 1190, openedAtMs: preExpMs - 7200_000 },
     quote: { bid: 1210, ask: 1230 },
-    nowMs,
+    nowMs: preExpMs,
   });
   assert.equal(exitRes.shouldExit, true);
   assert.match(exitRes.reason, /pre_expiry_guard/);
 
-  // Budget cap check: <= $1,600 per contract and <= $5,000 total
+  // 4. Off-NYSE Deribit sizing cap: <= 1.2% equity ($1,200) and max 1 contract off-NYSE
   const cand = {
-    contract: parseDeribitSymbol('BTC_USDC-29JAN27-50000-C'),
-    quote: { bid: 1490, ask: 1510, mid: 1500, spreadRatio: 0.0133 },
-    totalScore: 0.92,
+    contract: activeDeribit,
+    quote: { bid: 2380, ask: 2400, mid: 2390, spreadRatio: 0.0083 },
+    totalScore: 0.95,
   };
-  const sized = sizeOptionEntry({
+  const sizedOffNyse = sizeOptionEntry({
     candidate: cand,
     equity: 100_000,
     currentDeployedUsd: 0,
+    currentDeribitDeployedUsd: 0,
     openPositionCount: 0,
     openDeribitCount: 0,
-    usOptionFills: 2,
+    nyseEntryOpen: false,
+    usOptionFills: 0,
   });
-  assert.equal(sized.ok, true);
-  assert.ok(sized.estimatedPremiumUsd <= 100_000 * RISK_DEFAULTS.maxPerContractFrac + 1e-6);
+  assert.equal(sizedOffNyse.ok, true);
+  assert.ok(sizedOffNyse.estimatedPremiumUsd <= 100_000 * RISK_DEFAULTS.offNyseMaxDeribitFrac + 1e-6);
+
+  const secondDeribitBlocked = sizeOptionEntry({
+    candidate: { ...cand, contract: parseDeribitSymbol('ETH_USDC-29JAN27-1600-C') },
+    equity: 100_000,
+    currentDeployedUsd: sizedOffNyse.estimatedPremiumUsd,
+    currentDeribitDeployedUsd: sizedOffNyse.estimatedPremiumUsd,
+    openPositionCount: 1,
+    openDeribitCount: 1,
+    nyseEntryOpen: false,
+    usOptionFills: 0,
+  });
+  assert.equal(secondDeribitBlocked.ok, false);
 
   // Annualized MPPM(gamma=10) math sanity
   const steadyMppm = computeAnnualizedMppm([0.0025, 0.0030, 0.0020, 0.0028, 0.0022], { gamma: 10 });

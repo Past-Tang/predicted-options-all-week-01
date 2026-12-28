@@ -4,9 +4,14 @@
 const OCC_REGEX = /^([A-Z]{1,6})(\d{2})(\d{2})(\d{2})([CP])(\d{8})$/;
 const DERIBIT_REGEX = /^(BTC|ETH)_USDC-(\d{1,2})([A-Z]{3})(\d{2})-(\d+(?:\.\d+)?)-([CP])$/;
 const INDEX_ETF_SET = new Set(['SPY', 'QQQ', 'IWM', 'DIA']);
+const PRIMARY_US_GRID_ETFS = new Set(['SPY', 'QQQ']);
 
 export function isIndexEtfUnderlying(symbol) {
   return INDEX_ETF_SET.has(String(symbol ?? '').trim().toUpperCase());
+}
+
+export function isPrimaryUsGridUnderlying(symbol) {
+  return PRIMARY_US_GRID_ETFS.has(String(symbol ?? '').trim().toUpperCase());
 }
 
 const MONTH_MAP = {
@@ -229,7 +234,7 @@ export function isNyseBusinessDay(dateStr, weekday) {
 }
 
 /**
- * Mandatory NYSE regular-session entry guard (`09:36-15:45 America/New_York`, Mon-Fri, non-holiday).
+ * Mandatory NYSE regular-session entry guard (`09:36-15:48 America/New_York`, Mon-Fri, non-holiday).
  * Avoids opening/closing auction spread dislocations and guarantees 0 out-of-session US order refusals.
  */
 export function isNyseRegularEntryWindow(nowMs = Date.now(), clockDoc = null) {
@@ -241,8 +246,8 @@ export function isNyseRegularEntryWindow(nowMs = Date.now(), clockDoc = null) {
   }
   const ny = getNewYorkClockParts(nowMs);
   if (!isNyseBusinessDay(ny.dateStr, ny.weekday)) return false;
-  // 09:36 = 576 mins, 15:45 = 945 mins
-  return ny.minutesOfDay >= 9 * 60 + 36 && ny.minutesOfDay <= 15 * 60 + 45;
+  // 09:36 = 576 mins, 15:48 = 948 mins
+  return ny.minutesOfDay >= 9 * 60 + 36 && ny.minutesOfDay <= 15 * 60 + 48;
 }
 
 /**
