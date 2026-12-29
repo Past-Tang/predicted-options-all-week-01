@@ -18,25 +18,43 @@ export const RISK_DEFAULTS = Object.freeze({
   targetWeeklyMinFills: 12,         // >= 12 valid option fills across the week
   minExpiryCloseHours: 48,          // Auto-close any contract < 48h before expiry
   minHoldMinutesForStop: 12,        // >= 12m minimum hold before thesis-break stop
-  realizableTakeProfitMult: 1.09,   // Net realizable intraday harvest: bid >= entryAsk * 1.09
+  realizableTakeProfitMult: 1.09,   // Harvest at +9% when trend softens (ER < 0.32); uncapped trailing when ER >= 0.32!
   realizableTrailActivateMult: 1.065,// Activate trailing lock once bid >= entryAsk * 1.065
-  realizableTrailFloorMult: 1.035,  // Lock bid >= entryAsk * 1.035 once +6.5% bid-over-ask reached
+  realizableTrailFloorMult: 1.035,  // Lock bid >= entryAsk * 1.035 once +6.5% bid-over-ask reached (trails 4.5% on strong ER >= 0.32 runners)
+  strongRunnerMinEr: 0.32,          // Let strong ER >= 0.32 intraday winners run uncapped with dynamic trailing lock!
+  strongRunnerTrailGap: 0.045,      // Trail 4.5% behind option high-water bid/entryAsk multiple on strong runners
+  splitArmTier1Peak: 0.0014,        // +0.14% intraday equity peak -> arm +0.06% live trailing floor
+  splitArmTier1Floor: 0.0006,       // +0.06% live trailing floor (never flattens on the way up!)
+  splitDynamicTrailStartPeak: 0.0025,// Above +0.25% equity peak, trail continuously at peakReturn - 0.10% uncapped!
+  splitDynamicTrailOffset: 0.0010,  // 0.10% trailing offset behind intraday high-water-mark return
   midThesisStopMult: 0.88,          // Genuine thesis break: optionMid <= entryMid * 0.88 (-12% true mid drop)
   underlyingAtrBreakMult: 1.15,     // Underlying breaks 1.15 * ATR against direction
   dailyHardStopPct: -0.0020,        // -0.20% (-$200) hard daily NYSE split stop -> flatten 100% to cash!
 });
 
-// Early 3-Tier Intraday NYSE-day split profit-lock ratchet tuned for annualized MPPM(gamma=10).
+// Legacy tier reference + Dynamic Asymmetric Trailing Floor calculator (`computeDynamicSplitTrailingFloor`).
 export const NYSE_SPLIT_PROFIT_TIERS = Object.freeze([
-  { peakReturn: 0.0065, lockReturn: 0.0045, label: 'tier3_+0.65%_lock_+0.45%' },
-  { peakReturn: 0.0032, lockReturn: 0.0020, label: 'tier2_+0.32%_lock_+0.20%' },
-  { peakReturn: 0.0014, lockReturn: 0.0006, label: 'tier1_+0.14%_lock_+0.06%' },
+  { peakReturn: 0.0025, lockReturn: 0.0015, label: 'dynamic_asymmetric_trail_peak_minus_0.10%' },
+  { peakReturn: 0.0014, lockReturn: 0.0006, label: 'tier1_+0.14%_arm_+0.06%' },
 ]);
 
+export function computeDynamicSplitTrailingFloor(peakReturn, cfg = RISK_DEFAULTS) {
+  if (peakReturn >= cfg.splitDynamicTrailStartPeak) {
+    return peakReturn - cfg.splitDynamicTrailOffset;
+  }
+  if (peakReturn >= cfg.splitArmTier1Peak) {
+    return cfg.splitArmTier1Floor;
+  }
+  return null;
+}
+
 /**
- * Intraday NYSE split profit-lock ratchet & -0.20% (-$200) hard daily stop:
- * - Tiers: +0.14% -> lock +0.06%, +0.32% -> lock +0.20%, +0.65% -> lock +0.45%.
- * - Hard daily stop: -0.20% (-$200) -> flatten 100% to cash for the rest of the NYSE session.
+ * Dynamic Asymmetric Trailing Profit-Lock & -0.20% (-$200) Hard Daily Stop (Barbell Podium Attacker):
+ * - Never hard-flattens on the way up:
+ *   * `peakReturn >= +0.14%` arms a live `+0.06%` trailing floor.
+ *   * `peakReturn >= +0.25%` trails continuously at `peakReturn - 0.10%` with uncapped upside!
+ * - Flattens intraday ONLY when `dayReturn <= activeTrailingFloor`, `trueMidDayReturn <= -0.20%` hard daily stop,
+ *   or `15:48 ET` EOD cash flatten.
  */
 export function evaluateNyseDaySplitRisk({
   nyseSplitKey,
@@ -70,28 +88,37 @@ export function evaluateNyseDaySplitRisk({
   const dayReturn = (markEq - state.openEquity) / state.openEquity;
   const trueMidDayReturn = (midEq - state.openEquity) / state.openEquity;
   const peakReturn = (state.peakEquity - state.openEquity) / state.openEquity;
+  const dynamicFloor = computeDynamicSplitTrailingFloor(peakReturn, cfg);
 
-  let activeTier = null;
-  for (const tier of NYSE_SPLIT_PROFIT_TIERS) {
-    if (peakReturn >= tier.peakReturn) {
-      activeTier = tier;
-      break;
-    }
-  }
+  const activeTier =
+    dynamicFloor !== null
+      ? {
+          peakReturn,
+          lockReturn: dynamicFloor,
+          label:
+            peakReturn >= cfg.splitDynamicTrailStartPeak
+              ? `dynamic_trail_peak_+${(peakReturn * 100).toFixed(3)}%_floor_+${(dynamicFloor * 100).toFixed(3)}%`
+              : 'tier1_+0.14%_floor_+0.06%',
+        }
+      : null;
 
   if (!state.profitLocked && !state.hardStopped) {
     if (trueMidDayReturn <= cfg.dailyHardStopPct || dayReturn <= cfg.dailyHardStopPct - 0.0004) {
       state.hardStopped = true;
       state.haltReason = `daily_hard_stop_${(Math.min(dayReturn, trueMidDayReturn) * 100).toFixed(3)}pct`;
-    } else if (activeTier && dayReturn <= activeTier.lockReturn) {
+    } else if (dynamicFloor !== null && dayReturn <= dynamicFloor) {
       state.profitLocked = true;
-      state.haltReason = `profit_lock_ratchet_${activeTier.label}_at_${(dayReturn * 100).toFixed(3)}pct`;
+      state.haltReason = `dynamic_profit_lock_${activeTier.label}_at_+${(dayReturn * 100).toFixed(3)}pct`;
     }
   }
 
   const flattenPositions = Boolean(state.hardStopped || state.profitLocked);
   const haltNewEntries = flattenPositions;
-  const reason = flattenPositions ? state.haltReason : 'ok';
+  const reason = flattenPositions
+    ? state.haltReason
+    : dynamicFloor !== null
+      ? `armed_floor_+${(dynamicFloor * 100).toFixed(3)}pct`
+      : 'ok';
 
   return {
     dayState: state,
@@ -99,7 +126,7 @@ export function evaluateNyseDaySplitRisk({
     trueMidDayReturn,
     peakReturn,
     activeTier,
-    lockedFloor: activeTier ? activeTier.lockReturn : cfg.dailyHardStopPct,
+    lockedFloor: dynamicFloor ?? cfg.dailyHardStopPct,
     haltNewEntries,
     flattenPositions,
     reason,
@@ -147,24 +174,33 @@ export function evaluatePositionExit({
   const remHours = hoursToExpiry(contract.expiryMs, nowMs);
   const isUrgentExpiry = remHours < cfg.minExpiryCloseHours;
 
-  if (!quote || !(quote.bid > 0)) {
+  const hasVenueMark = Number.isFinite(position.markPrice) && position.markPrice > 0;
+  const effBid = hasVenueMark ? position.markPrice : quote?.bid;
+  const effAsk = hasVenueMark
+    ? Math.max(position.markPrice, position.markPrice + Math.max(0.02, (quote?.ask ?? position.markPrice) - (quote?.bid ?? position.markPrice)))
+    : quote?.ask;
+
+  if (!(effBid > 0)) {
     return { shouldExit: false, reason: 'missing_live_bid_quote' };
   }
 
   const spreadCheck = evaluateSpreadGate({
-    bid: quote.bid,
-    ask: quote.ask,
+    bid: effBid,
+    ask: Math.max(effBid, effAsk ?? effBid),
     venue: contract.venue,
+    underlying: contract.underlying,
     isExit: true,
   });
   if (!spreadCheck.ok) {
     return { shouldExit: false, reason: spreadCheck.reason };
   }
 
-  const entryAsk = Number(posMeta.entryAsk ?? posMeta.entryPrice ?? position.avgEntryPrice ?? 0);
+  // Prefer authoritative venue fill price (`position.avgEntryPrice`) over delayed quote metadata!
+  const entryAsk = Number(position.avgEntryPrice ?? posMeta.entryAsk ?? posMeta.entryPrice ?? 0);
   const entryMid = Number(
-    posMeta.entryMid ??
-      (entryAsk > 0 ? entryAsk * (1 - 0.5 * Math.min(0.025, spreadCheck.spreadRatio)) : 0),
+    position.avgEntryPrice
+      ? position.avgEntryPrice * (1 - 0.5 * Math.min(0.025, spreadCheck.spreadRatio))
+      : (posMeta.entryMid ?? (entryAsk > 0 ? entryAsk * (1 - 0.5 * Math.min(0.025, spreadCheck.spreadRatio)) : 0)),
   );
   const openedAtMs = Number(posMeta.openedAtMs ?? nowMs);
   const heldMinutes = Math.max(0, (nowMs - openedAtMs) / 60_000);
@@ -208,8 +244,14 @@ export function evaluatePositionExit({
     };
   }
 
-  // 4. Net realizable Take-Profit (`bid >= entryAsk * 1.09`)
-  if (entryAsk > 0 && bidToAskMult >= cfg.realizableTakeProfitMult) {
+  const optionDir = contract.optionType === 'call' ? 1 : -1;
+  const isStrongAlignedRunner =
+    Boolean(regime?.ready) &&
+    regime.direction === optionDir &&
+    Number(regime.blendedEr ?? 0) >= cfg.strongRunnerMinEr;
+
+  // 4. Net realizable Take-Profit: harvest at +9% when trend softens; let strong ER >= 0.32 winners run uncapped!
+  if (entryAsk > 0 && !isStrongAlignedRunner && bidToAskMult >= cfg.realizableTakeProfitMult) {
     return {
       shouldExit: true,
       urgentEod: false,
@@ -220,9 +262,11 @@ export function evaluatePositionExit({
     };
   }
 
-  // 5. Net realizable Trailing Profit Lock (`bid >= entryAsk * 1.065` -> lock `entryAsk * 1.035`)
+  // 5. Net realizable Asymmetric Trailing Profit Lock (trails uncapped runners by 4.5% from high-water bid/entryAsk)
   if (entryAsk > 0 && peakBidToAskMult >= cfg.realizableTrailActivateMult) {
-    const trailGap = cfg.realizableTrailActivateMult - cfg.realizableTrailFloorMult; // 0.030
+    const trailGap = isStrongAlignedRunner
+      ? cfg.strongRunnerTrailGap
+      : cfg.realizableTrailActivateMult - cfg.realizableTrailFloorMult;
     const floorMult = Math.max(cfg.realizableTrailFloorMult, peakBidToAskMult - trailGap);
     if (bidToAskMult <= floorMult) {
       return {
@@ -249,7 +293,6 @@ export function evaluatePositionExit({
       };
     }
 
-    const optionDir = contract.optionType === 'call' ? 1 : -1;
     const entrySpot = Number(posMeta.entrySpot ?? 0);
     const currentSpot = Number(quote.underlyingPrice ?? regime?.spot ?? 0);
     const atrFrac = Math.max(0.0025, Number(posMeta.entryAtr ?? regime?.atr15 ?? 0.006));

@@ -179,16 +179,18 @@ test('Black-Scholes-Merton pricing, put-call parity, IV solver round-trip, and 4
   });
   assert.ok(Math.abs(solved - sigma) < 1e-4);
 
-  // Spread gate: v3 US OPRA requires <= 1.4% NBBO spread (1.33% passes, 2.01% fails)
-  assert.equal(evaluateSpreadGate({ bid: 5.96, ask: 6.04, venue: 'ALPACA_OPRA' }).ok, true);
-  assert.equal(evaluateSpreadGate({ bid: 5.90, ask: 6.02, venue: 'ALPACA_OPRA' }).ok, false);
+  // Tier-aware spread gate: Index ETFs <= 1.8%, Single-Stock Mega-Caps (MSFT/META/AAPL/NVDA) <= 3.8% (<5% zero surcharge!)
+  assert.equal(evaluateSpreadGate({ bid: 5.96, ask: 6.04, venue: 'ALPACA_OPRA', underlying: 'SPY' }).ok, true);
+  assert.equal(evaluateSpreadGate({ bid: 5.90, ask: 6.02, venue: 'ALPACA_OPRA', underlying: 'SPY' }).ok, false);
+  assert.equal(evaluateSpreadGate({ bid: 8.55, ask: 8.85, venue: 'ALPACA_OPRA', underlying: 'MSFT' }).ok, true);
+  assert.equal(evaluateSpreadGate({ bid: 8.40, ask: 8.85, venue: 'ALPACA_OPRA', underlying: 'MSFT' }).ok, false);
   assert.equal(evaluateSpreadGate({ bid: 980, ask: 1020, venue: 'DERIBIT' }).ok, true);
 
-  // Marketable collared limit pricing
-  const buyLim = buildCollaredLimitPrice({ side: 'buy', bid: 5.96, ask: 6.04, priceIncrement: 0.01 });
-  const sellLim = buildCollaredLimitPrice({ side: 'sell', bid: 5.96, ask: 6.04, priceIncrement: 0.01, urgentEod: true });
-  assert.ok(Number(buyLim) >= 6.04 && Number(buyLim) <= 6.20);
-  assert.ok(Number(sellLim) <= 5.96 && Number(sellLim) >= 5.50);
+  // Marketable collared limit pricing (re-anchors to real-time BSM mid without clamping to 15m-delayed ask!)
+  const buyLim = buildCollaredLimitPrice({ side: 'buy', bid: 8.34, ask: 8.38, realtimeBsmMid: 8.94, priceIncrement: 0.01 });
+  const sellLim = buildCollaredLimitPrice({ side: 'sell', bid: 5.96, ask: 6.04, liveMarkPrice: 5.96, priceIncrement: 0.01, urgentEod: true });
+  assert.ok(Number(buyLim) >= 9.20 && Number(buyLim) <= 9.45);
+  assert.ok(Number(sellLim) <= 5.96 && Number(sellLim) >= 5.30);
 });
 
 test('v3 pure intraday OPRA: Deribit disabled, <=4.2% 3-bucket budget, 15:50 ET EOD flatten, early ratchet & -0.20% stop', () => {
@@ -210,23 +212,48 @@ test('v3 pure intraday OPRA: Deribit disabled, <=4.2% 3-bucket budget, 15:50 ET 
   });
   assert.ok(spyTight <= 0.022);
 
-  // 2. Early 3-tier intraday NYSE split ratchet (+0.14%->+0.06%, +0.32%->+0.20%, +0.65%->+0.45%) & -0.20% hard stop
+  // 2. Dynamic Asymmetric Trailing Profit-Lock (+0.14%->+0.06% live floor; >=+0.25% -> peakReturn - 0.10% uncapped!) & -0.20% hard stop
   let split = evaluateNyseDaySplitRisk({ nyseSplitKey: '2026-12-29', currentEquity: 100_000 });
   split = evaluateNyseDaySplitRisk({
     nyseSplitKey: '2026-12-29',
-    currentEquity: 100_160, // +0.16% -> activates Tier 1 (+0.14% -> lock +0.06%)
+    currentEquity: 100_160, // +0.16% -> arms +0.06% live floor WITHOUT flattening!
     dayState: split.dayState,
   });
   assert.equal(split.flattenPositions, false);
+  assert.equal(split.haltNewEntries, false);
   assert.equal(split.lockedFloor, 0.0006);
 
-  const lockedTier1 = evaluateNyseDaySplitRisk({
+  // Let winner run uncapped to +0.85% -> dynamic floor moves continuously to +0.75% (peak - 0.10%)!
+  split = evaluateNyseDaySplitRisk({
     nyseSplitKey: '2026-12-29',
-    currentEquity: 100_055, // +0.055% <= +0.06% locked floor -> flattens 100% to cash!
+    currentEquity: 100_850,
     dayState: split.dayState,
   });
-  assert.equal(lockedTier1.flattenPositions, true);
-  assert.equal(lockedTier1.haltNewEntries, true);
+  assert.equal(split.flattenPositions, false);
+  assert.ok(Math.abs(split.lockedFloor - 0.0075) < 1e-9);
+
+  // Pullback to +0.74% (<= +0.75% dynamic floor) locks the +0.74% day into cash!
+  const lockedDynamic = evaluateNyseDaySplitRisk({
+    nyseSplitKey: '2026-12-29',
+    currentEquity: 100_740,
+    dayState: split.dayState,
+  });
+  assert.equal(lockedDynamic.flattenPositions, true);
+  assert.equal(lockedDynamic.haltNewEntries, true);
+
+  // Strong ER >= 0.32 individual option winner rides uncapped past +9% (+18% gain still holding!)
+  const runnerOpt = parseOccSymbol('MSFT270115P00465000');
+  const runnerHold = evaluatePositionExit({
+    contract: runnerOpt,
+    position: { qty: 1, avgEntryPrice: 10.0 },
+    posMeta: { entryAsk: 10.0, entryMid: 9.85, openedAtMs: Date.UTC(2026, 11, 29, 15, 0, 0) },
+    quote: { bid: 11.80, ask: 12.00 }, // +18% over entryAsk!
+    regime: { ready: true, direction: -1, blendedEr: 0.55 },
+    nyseExitOpen: true,
+    nyseEodFlatten: false,
+    nowMs: Date.UTC(2026, 11, 29, 15, 30, 0),
+  });
+  assert.equal(runnerHold.shouldExit, false);
 
   let lossSplit = evaluateNyseDaySplitRisk({ nyseSplitKey: '2026-12-30', currentEquity: 100_000 });
   lossSplit = evaluateNyseDaySplitRisk({

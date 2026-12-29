@@ -1,7 +1,7 @@
 // Black-Scholes-Merton Analytical Pricing, Greeks, Implied Volatility Solver, Zero-Surcharge Spread Gate,
 // and Live Deribit + Yahoo Finance Option/Underlying Feeds for Vega Vol Arbitrage.
 
-import { getNewYorkClockParts, snapPriceToIncrement } from './instruments.mjs';
+import { getNewYorkClockParts, isIndexEtfUnderlying, snapPriceToIncrement } from './instruments.mjs';
 
 const SQRT_2PI = Math.sqrt(2 * Math.PI);
 const DEFAULT_DERIBIT_PUBLIC_URL = 'https://www.deribit.com/api/v2/public';
@@ -10,11 +10,13 @@ const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
 // Hard zero-surcharge & round-trip friction caps:
 // - Deribit: ((ask - bid) + 2 * min(0.0003 * underlyingPrice, 0.125 * ask)) / ask <= 0.030 (3.0%)
 // - US OPRA: ((ask - bid) + 2 * perShareOneWayFee) / ask <= 0.025 (2.5%)
-export const MAX_ENTRY_SPREAD_RATIO = 0.014; // <= 1.4% option NBBO spread for v3 intraday US OPRA
+export const MAX_ENTRY_SPREAD_RATIO = 0.018; // <= 1.8% NBBO spread on index ETFs (SPY/QQQ/IWM)
+export const MAX_SINGLE_STOCK_SPREAD_RATIO = 0.038; // <= 3.8% NBBO spread on mega-caps (NVDA/AAPL/MSFT/META/AMD; <5% zero-surcharge!)
 export const MAX_DERIBIT_ENTRY_SPREAD_RATIO = 0.042; // <= 4.2% if Deribit ever explicitly enabled
 export const MAX_DERIBIT_ROUND_TRIP_COST_FRAC = 0.030; // <= 3.0% total spread + 2x coin fee
-export const MAX_US_ROUND_TRIP_COST_FRAC = 0.022; // <= 2.2% total spread + 2x US option fee
-export const MAX_US_TIGHT_DOLLAR_SPREAD = 0.04; // <= $0.04 penny-tight spread (capped at <= 1.4% of mid)
+export const MAX_US_ROUND_TRIP_COST_FRAC = 0.024; // <= 2.4% on index ETFs
+export const MAX_SINGLE_STOCK_ROUND_TRIP_COST_FRAC = 0.042; // <= 4.2% on single-stock mega-caps
+export const MAX_US_TIGHT_DOLLAR_SPREAD = 0.05; // <= $0.05 penny/nickel tight spread
 export const MAX_EXIT_SPREAD_RATIO = 0.096; // predicted.gg accepts up to 10% (or <= $0.10)
 
 const US_DIVIDEND_YIELDS = Object.freeze({
@@ -229,14 +231,18 @@ export function solveImpliedVolatility({
 }
 
 /**
- * Enforce tight option NBBO spread discipline (`<= 1.4%` on US OPRA v3, `<= 4.2%` on Deribit).
+ * Enforce tier-aware option NBBO spread discipline:
+ * - US Index ETFs (`SPY/QQQ/IWM`): `<= 1.8%`
+ * - US Single-Stock Mega-Caps (`NVDA/AAPL/MSFT/META/AMD`): `<= 3.8%` (strictly below RULES.txt 5% surcharge threshold)
+ * - Deribit: `<= 4.2%`
  */
 export function evaluateSpreadGate({
   bid,
   ask,
   venue = 'ALPACA_OPRA',
+  underlying = '',
   isExit = false,
-  maxEntrySpreadRatio = MAX_ENTRY_SPREAD_RATIO,
+  maxEntrySpreadRatio = null,
 }) {
   const b = Number(bid);
   const a = Number(ask);
@@ -261,8 +267,17 @@ export function evaluateSpreadGate({
     };
   }
 
-  const effectiveCap =
-    venue === 'DERIBIT' ? Math.max(maxEntrySpreadRatio, MAX_DERIBIT_ENTRY_SPREAD_RATIO) : maxEntrySpreadRatio;
+  let effectiveCap;
+  if (Number.isFinite(maxEntrySpreadRatio) && maxEntrySpreadRatio > 0) {
+    effectiveCap = maxEntrySpreadRatio;
+  } else if (venue === 'DERIBIT') {
+    effectiveCap = MAX_DERIBIT_ENTRY_SPREAD_RATIO;
+  } else if (underlying && !isIndexEtfUnderlying(underlying)) {
+    effectiveCap = MAX_SINGLE_STOCK_SPREAD_RATIO;
+  } else {
+    effectiveCap = MAX_ENTRY_SPREAD_RATIO;
+  }
+
   const ok = spreadRatio <= effectiveCap + 1e-9;
   return {
     ok,
@@ -313,33 +328,37 @@ export function computeIntradaySessionVwap(bars = []) {
 
 /**
  * Build a marketable collared limit price snapped to `priceIncrement` (never uncapped raw market orders!).
+ * Re-anchors fully to `realtimeBsmMid` (without clamping back to 15m-delayed Yahoo ask/bid) so trending
+ * OPRA entries and exits fill immediately at live venue ask/bid instead of sitting unfilled behind real-time spot.
  */
 export function buildCollaredLimitPrice({
   side,
   bid,
   ask,
   realtimeBsmMid = null,
+  liveMarkPrice = null,
   priceIncrement = 0.01,
   urgentEod = false,
 }) {
   const b = Number(bid);
   const a = Number(ask);
-  const mid = 0.5 * (b + a);
-  const halfSpread = Math.max(0.005, 0.5 * (a - b));
+  const halfSpread = Math.max(0.01, 0.5 * Math.max(0, a - b));
+  const hasLiveMark = Number.isFinite(liveMarkPrice) && liveMarkPrice > 0;
+  const hasRealtimeMid = Number.isFinite(realtimeBsmMid) && realtimeBsmMid > 0;
 
   if (side === 'buy') {
-    const reanchoredAsk =
-      Number.isFinite(realtimeBsmMid) && realtimeBsmMid > mid ? realtimeBsmMid + halfSpread : a;
-    const rawBuyLimit = Math.min(reanchoredAsk * 1.010 + 0.01, a * 1.022 + 0.02);
+    const estLiveAsk = hasRealtimeMid ? Math.max(a, realtimeBsmMid + halfSpread) : a;
+    const rawBuyLimit = estLiveAsk * 1.035 + 0.04;
     return snapPriceToIncrement(rawBuyLimit, priceIncrement, 'ceil');
   }
 
-  const reanchoredBid =
-    Number.isFinite(realtimeBsmMid) && realtimeBsmMid > 0 && realtimeBsmMid < mid
-      ? Math.max(0.01, realtimeBsmMid - halfSpread)
+  const estLiveBid = hasLiveMark
+    ? liveMarkPrice
+    : hasRealtimeMid
+      ? Math.min(b, Math.max(0.02, realtimeBsmMid - halfSpread))
       : b;
-  const collarFactor = urgentEod ? 0.960 : 0.988;
-  const rawSellLimit = Math.max(Number(priceIncrement), reanchoredBid * collarFactor - 0.01);
+  const collarFactor = urgentEod ? 0.920 : 0.965;
+  const rawSellLimit = Math.max(Number(priceIncrement), estLiveBid * collarFactor - 0.02);
   return snapPriceToIncrement(rawSellLimit, priceIncrement, 'floor');
 }
 

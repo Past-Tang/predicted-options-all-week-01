@@ -53,7 +53,7 @@ import { analyzeUnderlyingRegime, rankOptionCandidates } from './signals.mjs';
 
 const COMMIT8_RE = /^[0-9a-f]{8}$/i;
 const RACE_ORDER_TAG_RE = /^mf1\.[0-9a-f]{8}\.\d+$/;
-const DEFAULT_US_UNDERLYINGS = ['SPY', 'QQQ', 'NVDA', 'AAPL', 'MSFT', 'META'];
+const DEFAULT_US_UNDERLYINGS = ['SPY', 'QQQ', 'IWM', 'NVDA', 'AAPL', 'MSFT', 'META', 'AMD'];
 const DEFAULT_DERIBIT_UNDERLYINGS = ['BTC_USDC', 'ETH_USDC'];
 
 /**
@@ -425,7 +425,7 @@ export async function runStrategyCycle({
     if (usChainsCache.has(underlying)) return usChainsCache.get(underlying);
     const data = marketOverrides?.usChains?.[underlying]
       ? marketOverrides.usChains[underlying]
-      : await yahooChain.fetchOptionChain(underlying, { minDte: 10, maxDte: 28, nowMs });
+      : await yahooChain.fetchOptionChain(underlying, { minDte: 6, maxDte: 34, nowMs });
     usChainsCache.set(underlying, data);
     return data;
   }
@@ -500,12 +500,13 @@ export async function runStrategyCycle({
           pos.contract.qtyDecimals,
         ) ?? pos.qtyText;
 
-      const fallbackBid = quote?.bid ?? pos.markPrice ?? pos.avgEntryPrice ?? 0.05;
-      const fallbackAsk = quote?.ask ?? fallbackBid * 1.02;
+      const fallbackBid = pos.markPrice ?? quote?.bid ?? pos.avgEntryPrice ?? 0.05;
+      const fallbackAsk = Math.max(fallbackBid, quote?.ask ?? fallbackBid * 1.02);
       const sellLimitPrice = buildCollaredLimitPrice({
         side: 'sell',
         bid: Math.max(0.01, fallbackBid),
-        ask: Math.max(fallbackBid, fallbackAsk),
+        ask: fallbackAsk,
+        liveMarkPrice: pos.markPrice,
         priceIncrement: pos.contract.priceIncrement,
         urgentEod: Boolean(exitEval.urgentEod),
       });
@@ -631,7 +632,11 @@ export async function runStrategyCycle({
           if (!parsed) continue;
           rawCandidates.push({
             contract: parsed,
-            quote: { ...q, underlyingPrice: regime.spot ?? chain.spot },
+            quote: {
+              ...q,
+              chainSpot: chain.spot ?? regime.spot,
+              underlyingPrice: regime.spot ?? chain.spot,
+            },
           });
         }
 
@@ -640,9 +645,9 @@ export async function runStrategyCycle({
           regime,
           maxContractBudgetUsd,
           usPriorityMode,
-          maxEntrySpreadRatio: MAX_ENTRY_SPREAD_RATIO,
+          maxEntrySpreadRatio: null,
           nowMs,
-        }).slice(0, 4);
+        }).slice(0, 5);
 
         for (const cand of topForSym) {
           const liveInst = await registry.verifySymbolLive(cand.contract.symbol, { nowMs });

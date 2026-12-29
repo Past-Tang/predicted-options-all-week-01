@@ -14,13 +14,13 @@
    - Disables off-hours Deribit trading by default (`ENABLE_DERIBIT=false`), focusing `100%` on ultra-liquid US OPRA options (`SPY`, `QQQ`, `NVDA`, `AAPL`, `MSFT`, `META` verified live on `GET /v1/instruments/{symbol}`) during **`09:45-15:45 America/New_York`** (skipping `09:30-09:45 ET` opening chop).
    - Automatically **flattens `100%` of open option positions to cash at `15:48-15:58 America/New_York`** every NYSE session so overnight gap risk is strictly **`0.00%`**, while locking the **252-day NYSE scoring grid** and clearing `min_fills >= 10` (`>= 12` paced US OPRA fills).
 
-2. **Collared Limit Execution & Deep/Near-ITM Tight-Spread Selection (`src/pricing.mjs`, `src/signals.mjs`)**
-   - Dispatches **marketable collared `limit` orders** (never uncapped `type: "market"` orders) re-anchored to real-time underlying spot via analytical dividend-adjusted Black-Scholes-Merton fair value.
-   - Selects **`10-28 DTE`**, **`0.55-0.74 |delta|`** Calls (in bullish Intraday Session VWAP + Kaufman `ER >= 0.30` trends) and Puts (in bearish Intraday Session VWAP + `ER >= 0.30` trends) with option NBBO spread **`<= 1.4%`** and `40m` per-underlying post-exit anti-churn cooldown.
+2. **Collared Limit Execution & Deep/Near-ITM Tier-Aware Spread Selection (`src/pricing.mjs`, `src/signals.mjs`)**
+   - Dispatches **marketable collared `limit` orders** (never uncapped `type: "market"` orders) re-anchored to real-time underlying spot via analytical dividend-adjusted Black-Scholes-Merton fair value (solving IV against time-synchronized chain spot).
+   - Selects **`6-34 DTE`**, **`0.48-0.74 |delta|`** Calls and Puts aligned with Intraday Session VWAP + Kaufman Efficiency (`ER >= 0.24` blended / `>= 0.30` fast) with tier-aware NBBO spread caps (**`<= 1.8%` on index ETFs `SPY/QQQ/IWM`, `<= 3.8%` on mega-caps `NVDA/AAPL/MSFT/META/AMD`** — 100% zero-surcharge) and `40m` post-exit anti-churn cooldown.
 
-3. **Strict `MPPM(gamma = 10)` Bucket Budget & Early Intraday Profit-Lock Ratchet (`src/risk.mjs`)**
-   - Caps total deployed option premium at **`<= 4.2%` of equity (`$4,200`, `>= 95.8%` USD cash reserve)**, max **`$1,400` (`1.4%` equity) per underlying** across **`<= 3` uncorrelated buckets** (`INDEX: SPY/QQQ`, `SEMI: NVDA`, `MEGA: AAPL/MSFT/META`), sizing `$350-$700` contract slices while `usOptionFills < 12`.
-   - **Early Intraday NYSE Split Profit-Lock Ratchet**: `+0.14% -> lock +0.06%`, `+0.32% -> lock +0.20%`, `+0.65% -> lock +0.45%`, plus a **`-0.20%` (`-$200`) hard daily stop** that flattens `100%` to cash for the remainder of the NYSE day.
+3. **Strict `MPPM(gamma = 10)` Bucket Budget & Dynamic Asymmetric Trailing Profit-Lock (`src/risk.mjs`)**
+   - Caps total deployed option premium at **`<= 4.2%` of equity (`$4,200`, `>= 95.8%` USD cash reserve)**, max **`$1,400` (`1.4%` equity) per underlying** across **`<= 3` uncorrelated buckets** (`INDEX: SPY/QQQ/IWM`, `SEMI: NVDA/AMD`, `MEGA: AAPL/MSFT/META`), sizing `$350-$700` contract slices while `usOptionFills < 12`.
+   - **Dynamic Asymmetric Trailing Profit-Lock**: `+0.14%` peak arms a live `+0.06%` trailing floor without flattening on the way up, and above `+0.25%` trails continuously at **`peakReturn - 0.10%`** (letting strong `ER >= 0.32` intraday winners run uncapped!), flattening intraday only on pullback through the active trailing floor, `-0.20%` (`-$200`) hard daily stop, or `15:48 ET` EOD cash flatten.
 
 4. **Repo-to-Tape Attribution & Triple-Lock Bind Order Isolation (`src/bot.mjs`, `main.ts`)**
    - Every live race order is tagged `mf1.<commit8>.<n>` (`100%` tagged share) with a triple-lock assertion preventing any non-option order or interaction with the resting `mf1:` `$1` `BTC-USD` bind order.

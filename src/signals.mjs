@@ -5,6 +5,7 @@
 import { dteDays, hoursToExpiry, isIndexEtfUnderlying, isPrimaryUsGridUnderlying } from './instruments.mjs';
 import {
   MAX_DERIBIT_ROUND_TRIP_COST_FRAC,
+  MAX_SINGLE_STOCK_ROUND_TRIP_COST_FRAC,
   MAX_US_ROUND_TRIP_COST_FRAC,
   blackScholesGreeks,
   computeIntradaySessionVwap,
@@ -16,13 +17,13 @@ import {
 
 export const DERIBIT_DELTA_MIN = 0.48;
 export const DERIBIT_DELTA_MAX = 0.68;
-export const US_DELTA_MIN = 0.55;
+export const US_DELTA_MIN = 0.48;
 export const US_DELTA_MAX = 0.74;
 export const DERIBIT_DTE_MIN_DAYS = 7;
 export const DERIBIT_DTE_MAX_DAYS = 40;
-export const US_DTE_MIN_DAYS = 10;
-export const US_DTE_MAX_DAYS = 28;
-export const US_MIN_ER = 0.30;
+export const US_DTE_MIN_DAYS = 6;
+export const US_DTE_MAX_DAYS = 34;
+export const US_MIN_ER = 0.24;
 export const DERIBIT_MIN_ER = 0.34;
 export const DERIBIT_MIN_CONVICTION = 0.55;
 
@@ -122,8 +123,13 @@ export function analyzeUnderlyingRegime({
   usPriorityMode = false,
 }) {
   const isCrypto = venue === 'DERIBIT';
-  const barsPerYear15m = isCrypto ? 365 * 96 : 252 * 26;
-  const barsPerYear1h = isCrypto ? 365 * 24 : 252 * 6.5;
+  const barStepMs =
+    bars15m.length >= 3 && bars15m[bars15m.length - 1].ts > bars15m[bars15m.length - 2].ts
+      ? bars15m[bars15m.length - 1].ts - bars15m[bars15m.length - 2].ts
+      : 900_000;
+  const usFastBarsPerDay = barStepMs <= 360_000 ? 78 : 26;
+  const barsPerYear15m = isCrypto ? 365 * 96 : 252 * usFastBarsPerDay;
+  const barsPerYear1h = isCrypto ? 365 * 24 : 252 * (usFastBarsPerDay === 78 ? 26 : 6.5);
 
   const closes15m = bars15m.map((b) => b.close).filter((x) => Number.isFinite(x) && x > 0);
   const closes1h = bars1h.map((b) => b.close).filter((x) => Number.isFinite(x) && x > 0);
@@ -176,18 +182,17 @@ export function analyzeUnderlyingRegime({
   const rawConviction = Math.min(1, Math.abs(compositeTrend) * 0.55 + blendedEr * 0.65);
   const sessionVwap = computeIntradaySessionVwap(bars15m) ?? emaSlow15;
 
-  // v3 Intraday OPRA requires Kaufman ER >= 0.30 + aligned intraday Session VWAP + EMA slope.
-  // Deribit (if ever enabled) requires ER >= 0.34 and conviction >= 0.55.
-  const minTrendZ = isCrypto ? 0.36 : 0.20;
-  const minEr = isCrypto ? DERIBIT_MIN_ER : US_MIN_ER;
-  const bullVwapOk = isCrypto ? true : spot >= sessionVwap * 0.9995;
-  const bearVwapOk = isCrypto ? true : spot <= sessionVwap * 1.0005;
+  // v3.1 Intraday OPRA: require blended ER >= 0.24 (or 5m fast ER >= 0.30) + aligned Session VWAP + EMA slope.
+  const minTrendZ = isCrypto ? 0.36 : 0.16;
+  const erPasses = isCrypto ? blendedEr >= DERIBIT_MIN_ER : (blendedEr >= US_MIN_ER || er15 >= 0.30);
+  const bullVwapOk = isCrypto ? true : spot >= sessionVwap * 0.9992;
+  const bearVwapOk = isCrypto ? true : spot <= sessionVwap * 1.0008;
 
   let direction = 0;
-  if (compositeTrend >= minTrendZ && blendedEr >= minEr && spot >= emaSlow15 * 0.999 && bullVwapOk) {
-    direction = 1; // Bullish VWAP + ER >= 0.30 -> Long Call
-  } else if (compositeTrend <= -minTrendZ && blendedEr >= minEr && spot <= emaSlow15 * 1.001 && bearVwapOk) {
-    direction = -1; // Bearish VWAP + ER >= 0.30 -> Long Put
+  if (compositeTrend >= minTrendZ && erPasses && spot >= emaSlow15 * 0.9985 && bullVwapOk) {
+    direction = 1; // Bullish VWAP + ER -> Long Call
+  } else if (compositeTrend <= -minTrendZ && erPasses && spot <= emaSlow15 * 1.0015 && bearVwapOk) {
+    direction = -1; // Bearish VWAP + ER -> Long Put
   }
 
   if (isCrypto && rawConviction < DERIBIT_MIN_CONVICTION) {
@@ -241,7 +246,6 @@ export function rankOptionCandidates({
   const maxDte = isUsVenue ? US_DTE_MAX_DAYS : DERIBIT_DTE_MAX_DAYS;
   const deltaMin = isUsVenue ? US_DELTA_MIN : DERIBIT_DELTA_MIN;
   const deltaMax = isUsVenue ? US_DELTA_MAX : DERIBIT_DELTA_MAX;
-  const maxRoundTripCost = isUsVenue ? MAX_US_ROUND_TRIP_COST_FRAC : MAX_DERIBIT_ROUND_TRIP_COST_FRAC;
 
   for (const item of candidates) {
     const { contract, quote } = item;
@@ -253,24 +257,32 @@ export function rankOptionCandidates({
     const dte = dteDays(contract.expiryMs, nowMs);
     if (remHours < 48 || dte < minDte || dte > maxDte) continue;
 
+    const isIndexEtf = isIndexEtfUnderlying(contract.underlying);
+    const maxRoundTripCost = !isUsVenue
+      ? MAX_DERIBIT_ROUND_TRIP_COST_FRAC
+      : isIndexEtf
+        ? MAX_US_ROUND_TRIP_COST_FRAC
+        : MAX_SINGLE_STOCK_ROUND_TRIP_COST_FRAC;
+
     const spreadCheck = evaluateSpreadGate({
       bid: quote.bid,
       ask: quote.ask,
       venue: contract.venue,
+      underlying: contract.underlying,
       isExit: false,
       maxEntrySpreadRatio,
     });
     if (!spreadCheck.ok) continue;
 
-    const spot = quote.underlyingPrice > 0 ? quote.underlyingPrice : regime.spot;
-    if (!(spot > 0)) continue;
+    const realtimeSpot = regime.spot > 0 ? regime.spot : quote.underlyingPrice;
+    const chainSpot = quote.chainSpot > 0 ? quote.chainSpot : (quote.underlyingPrice > 0 ? quote.underlyingPrice : realtimeSpot);
+    const spot = realtimeSpot;
+    if (!(spot > 0) || !(chainSpot > 0)) continue;
 
-    // Check minimum order notional against per-contract slice budget (<= 1.5% of equity = $1,500)
+    // Check minimum order notional against per-contract slice budget (<= $1,400)
     const minOrderCostUsd = contract.minQty * spreadCheck.ask * contract.multiplier;
     if (!(minOrderCostUsd > 0) || minOrderCostUsd > maxContractBudgetUsd) continue;
 
-    // Exact round-trip friction filter (spread + 2x venue fee) / ask:
-    // Deribit <= 3.0% (eliminates OTM coin-fee traps!), US OPRA <= 2.5%.
     const estUsContracts =
       contract.venue === 'ALPACA_OPRA'
         ? Math.max(1, Math.min(2, Math.floor(maxContractBudgetUsd / minOrderCostUsd)))
@@ -287,12 +299,15 @@ export function rankOptionCandidates({
     const dteYears = Math.max(1 / 365, dte / 365);
     const rate = contract.venue === 'DERIBIT' ? 0.0 : 0.042;
     const dividendYield = contract.venue === 'ALPACA_OPRA' ? dividendYieldForUnderlying(contract.underlying) : 0.0;
+
+    // Solve IV against time-synchronized chainSpot so 15m OPRA feed delay never distorts IV or BSM consistency,
+    // then re-evaluate BSM at realtimeSpot for live delta and collared limit price!
     const solvedIv =
       quote.markIv > 0.02
         ? quote.markIv
         : solveImpliedVolatility({
             marketPrice: spreadCheck.mid,
-            spot,
+            spot: chainSpot,
             strike: contract.strike,
             dteYears,
             rate,
@@ -300,8 +315,18 @@ export function rankOptionCandidates({
             optionType: contract.optionType,
           }) ?? (quote.yahooIv > 0.02 ? quote.yahooIv : regime.rvComposite);
 
+    const chainBsm = blackScholesGreeks({
+      spot: chainSpot,
+      strike: contract.strike,
+      dteYears,
+      iv: solvedIv,
+      rate,
+      dividendYield,
+      optionType: contract.optionType,
+    });
+
     const bsm = blackScholesGreeks({
-      spot,
+      spot: realtimeSpot,
       strike: contract.strike,
       dteYears,
       iv: solvedIv,
@@ -316,23 +341,27 @@ export function rankOptionCandidates({
 
     if (absDelta < deltaMin || absDelta > deltaMax) continue;
 
-    // Cross-validate quote vs BSM theoretical price on US options to reject stale/corrupt ticks
-    if (contract.venue === 'ALPACA_OPRA' && bsm.price > 0) {
-      const relDiff = Math.abs(spreadCheck.mid - bsm.price) / Math.max(0.25, spreadCheck.mid);
-      if (relDiff > 0.35) continue;
+    // Check minimum order notional at real-time estimated ask against slice budget (<= $1,400)
+    const halfSpr = 0.5 * spreadCheck.spread;
+    const realtimeEstAsk = Math.max(spreadCheck.ask, bsm.price + halfSpr);
+    const realtimeOrderCostUsd = contract.minQty * realtimeEstAsk * contract.multiplier;
+    if (!(realtimeOrderCostUsd > 0) || realtimeOrderCostUsd > maxContractBudgetUsd) continue;
+    // Cross-validate quote vs synchronized chainBsm theoretical price on US options to reject corrupt ticks
+    if (contract.venue === 'ALPACA_OPRA' && chainBsm.price > 0) {
+      const relDiff = Math.abs(spreadCheck.mid - chainBsm.price) / Math.max(0.25, spreadCheck.mid);
+      if (relDiff > 0.38) continue;
     }
 
     // Vega Vol Arbitrage Ratio: Implied Vol vs Overnight-Adjusted Structural Realized Vol Baseline.
-    const isIndexEtf = isIndexEtfUnderlying(contract.underlying);
     const isPrimaryUs = isPrimaryUsGridUnderlying(contract.underlying);
     const rvBaseline =
       contract.venue === 'ALPACA_OPRA'
-        ? Math.max(regime.rvComposite * 1.22, isIndexEtf ? 0.14 : 0.22)
+        ? Math.max(regime.rvComposite * 1.22, isIndexEtf ? 0.14 : 0.24)
         : Math.max(regime.rvComposite, contract.coin === 'BTC' ? 0.34 : 0.40);
 
     const ivToRv = solvedIv / rvBaseline;
-    const maxIvToRv = contract.venue === 'ALPACA_OPRA' ? (usPriorityMode ? 1.85 : 1.55) : 1.42;
-    const maxAbsIv = contract.venue === 'ALPACA_OPRA' ? (isIndexEtf ? 0.42 : 0.72) : 0.90;
+    const maxIvToRv = contract.venue === 'ALPACA_OPRA' ? (usPriorityMode ? 1.95 : 1.65) : 1.42;
+    const maxAbsIv = contract.venue === 'ALPACA_OPRA' ? (isIndexEtf ? 0.42 : 0.78) : 0.90;
     if (ivToRv > maxIvToRv || solvedIv > maxAbsIv) continue;
 
     // Component scores in [0, 1]: target deep/near-ITM 0.64 |delta| (0.55..0.74 band) & 10..28 DTE
@@ -365,8 +394,9 @@ export function rankOptionCandidates({
       quote: {
         ...quote,
         bid: spreadCheck.bid,
-        ask: spreadCheck.ask,
-        mid: spreadCheck.mid,
+        ask: realtimeEstAsk,
+        delayedAsk: spreadCheck.ask,
+        mid: Math.max(spreadCheck.mid, bsm.price),
         spread: spreadCheck.spread,
         spreadRatio: spreadCheck.spreadRatio,
         roundTripCostFrac,
