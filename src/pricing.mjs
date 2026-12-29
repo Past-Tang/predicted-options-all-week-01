@@ -1,6 +1,8 @@
 // Black-Scholes-Merton Analytical Pricing, Greeks, Implied Volatility Solver, Zero-Surcharge Spread Gate,
 // and Live Deribit + Yahoo Finance Option/Underlying Feeds for Vega Vol Arbitrage.
 
+import { getNewYorkClockParts, snapPriceToIncrement } from './instruments.mjs';
+
 const SQRT_2PI = Math.sqrt(2 * Math.PI);
 const DEFAULT_DERIBIT_PUBLIC_URL = 'https://www.deribit.com/api/v2/public';
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
@@ -8,10 +10,11 @@ const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
 // Hard zero-surcharge & round-trip friction caps:
 // - Deribit: ((ask - bid) + 2 * min(0.0003 * underlyingPrice, 0.125 * ask)) / ask <= 0.030 (3.0%)
 // - US OPRA: ((ask - bid) + 2 * perShareOneWayFee) / ask <= 0.025 (2.5%)
-export const MAX_ENTRY_SPREAD_RATIO = 0.042; // <= 4.2% of mid (zero >5% spread surcharge)
+export const MAX_ENTRY_SPREAD_RATIO = 0.014; // <= 1.4% option NBBO spread for v3 intraday US OPRA
+export const MAX_DERIBIT_ENTRY_SPREAD_RATIO = 0.042; // <= 4.2% if Deribit ever explicitly enabled
 export const MAX_DERIBIT_ROUND_TRIP_COST_FRAC = 0.030; // <= 3.0% total spread + 2x coin fee
-export const MAX_US_ROUND_TRIP_COST_FRAC = 0.025; // <= 2.5% total spread + 2x US option fee
-export const MAX_US_TIGHT_DOLLAR_SPREAD = 0.06; // <= $0.06 on liquid US options (still capped below 4.9% of mid)
+export const MAX_US_ROUND_TRIP_COST_FRAC = 0.022; // <= 2.2% total spread + 2x US option fee
+export const MAX_US_TIGHT_DOLLAR_SPREAD = 0.04; // <= $0.04 penny-tight spread (capped at <= 1.4% of mid)
 export const MAX_EXIT_SPREAD_RATIO = 0.096; // predicted.gg accepts up to 10% (or <= $0.10)
 
 const US_DIVIDEND_YIELDS = Object.freeze({
@@ -226,12 +229,12 @@ export function solveImpliedVolatility({
 }
 
 /**
- * Enforce zero-surcharge spread discipline (`spread / mid <= 0.042`, or `<= $0.06` & `< 4.9%` on liquid US options).
+ * Enforce tight option NBBO spread discipline (`<= 1.4%` on US OPRA v3, `<= 4.2%` on Deribit).
  */
 export function evaluateSpreadGate({
   bid,
   ask,
-  venue = 'DERIBIT',
+  venue = 'ALPACA_OPRA',
   isExit = false,
   maxEntrySpreadRatio = MAX_ENTRY_SPREAD_RATIO,
 }) {
@@ -258,14 +261,14 @@ export function evaluateSpreadGate({
     };
   }
 
-  const passesRatio = spreadRatio <= maxEntrySpreadRatio;
-  const passesUsPennyRule =
-    venue === 'ALPACA_OPRA' && spread <= MAX_US_TIGHT_DOLLAR_SPREAD + 1e-9 && spreadRatio <= 0.049;
-
-  const ok = passesRatio || passesUsPennyRule;
+  const effectiveCap =
+    venue === 'DERIBIT' ? Math.max(maxEntrySpreadRatio, MAX_DERIBIT_ENTRY_SPREAD_RATIO) : maxEntrySpreadRatio;
+  const ok = spreadRatio <= effectiveCap + 1e-9;
   return {
     ok,
-    reason: ok ? 'ok_zero_surcharge' : `spread_ratio_${(spreadRatio * 100).toFixed(2)}pct_above_4.20pct_cap`,
+    reason: ok
+      ? 'ok_tight_nbbo'
+      : `spread_ratio_${(spreadRatio * 100).toFixed(2)}pct_above_${(effectiveCap * 100).toFixed(2)}pct_cap`,
     bid: b,
     ask: a,
     mid,
@@ -273,6 +276,71 @@ export function evaluateSpreadGate({
     spreadRatio,
     surchargeFree: spreadRatio <= 0.05,
   };
+}
+
+/**
+ * Compute Intraday Session VWAP across the current New York trading day's regular-session bars.
+ */
+export function computeIntradaySessionVwap(bars = []) {
+  if (!Array.isArray(bars) || bars.length === 0) return null;
+  const lastBar = bars[bars.length - 1];
+  const targetDate = lastBar.ts > 0 ? getNewYorkClockParts(lastBar.ts).dateStr : null;
+
+  const sessionBars = targetDate
+    ? bars.filter((b) => {
+        if (!(b.ts > 0)) return false;
+        const ny = getNewYorkClockParts(b.ts);
+        return ny.dateStr === targetDate && ny.minutesOfDay >= 9 * 60 + 30 && ny.minutesOfDay <= 16 * 60;
+      })
+    : [];
+
+  const activeBars = sessionBars.length >= 3 ? sessionBars : bars.slice(-Math.min(bars.length, 20));
+  let pvSum = 0;
+  let volSum = 0;
+  let typSum = 0;
+
+  for (const b of activeBars) {
+    const typ = (Number(b.high) + Number(b.low) + Number(b.close)) / 3;
+    const vol = Math.max(0, Number(b.volume ?? 0));
+    pvSum += typ * vol;
+    volSum += vol;
+    typSum += typ;
+  }
+
+  if (volSum > 0) return pvSum / volSum;
+  return activeBars.length > 0 ? typSum / activeBars.length : null;
+}
+
+/**
+ * Build a marketable collared limit price snapped to `priceIncrement` (never uncapped raw market orders!).
+ */
+export function buildCollaredLimitPrice({
+  side,
+  bid,
+  ask,
+  realtimeBsmMid = null,
+  priceIncrement = 0.01,
+  urgentEod = false,
+}) {
+  const b = Number(bid);
+  const a = Number(ask);
+  const mid = 0.5 * (b + a);
+  const halfSpread = Math.max(0.005, 0.5 * (a - b));
+
+  if (side === 'buy') {
+    const reanchoredAsk =
+      Number.isFinite(realtimeBsmMid) && realtimeBsmMid > mid ? realtimeBsmMid + halfSpread : a;
+    const rawBuyLimit = Math.min(reanchoredAsk * 1.010 + 0.01, a * 1.022 + 0.02);
+    return snapPriceToIncrement(rawBuyLimit, priceIncrement, 'ceil');
+  }
+
+  const reanchoredBid =
+    Number.isFinite(realtimeBsmMid) && realtimeBsmMid > 0 && realtimeBsmMid < mid
+      ? Math.max(0.01, realtimeBsmMid - halfSpread)
+      : b;
+  const collarFactor = urgentEod ? 0.960 : 0.988;
+  const rawSellLimit = Math.max(Number(priceIncrement), reanchoredBid * collarFactor - 0.01);
+  return snapPriceToIncrement(rawSellLimit, priceIncrement, 'floor');
 }
 
 async function fetchJsonWithRetry(url, { headers = {}, timeoutMs = 15_000, retries = 1 } = {}) {

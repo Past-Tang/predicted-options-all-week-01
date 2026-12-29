@@ -8,7 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const COMPETITION_SLUG = 'predicted-options-all-week-01';
-const DEFAULT_EXPECTED_HANDLE = 'vega-surface-quant';
+const DEFAULT_EXPECTED_HANDLE = 'vega-intraday-opra';
 const MAX_BIND_FILE_BYTES = 16_384;
 const BASE32_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
 const HANDLE_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -150,6 +150,10 @@ export function validatePredictedBindBytes(
     receipt.signature.includes('PLACEHOLDER')
   ) {
     throw new Error('Receipt signature is missing or uninitialized placeholder');
+  }
+  const sigBytes = Buffer.from(receipt.signature, 'base64');
+  if (sigBytes.byteLength < 32) {
+    throw new Error(`Receipt signature decoded byte length too short: ${sigBytes.byteLength}`);
   }
 
   if (expectedAccountId && expectedAccountId.trim().length > 0) {

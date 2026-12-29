@@ -1,8 +1,8 @@
 {
-  "name": "vega-surface-quant",
-  "version": "2.0.0",
+  "name": "vega-intraday-opra",
+  "version": "3.0.0",
   "private": true,
-  "description": "Vega Surface Quant v2 — Microstructure & round-trip friction-hardened US OPRA & Deribit USDC options strategy optimized for MPPM(gamma=10)",
+  "description": "Vega Intraday OPRA v3 — Pure intraday US OPRA collared-limit options strategy (09:45-15:45 ET, 15:50 ET EOD cash flatten) optimized for MPPM(gamma=10)",
   "type": "module",
   "engines": {
     "node": ">=22.18.0"

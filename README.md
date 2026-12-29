@@ -2,42 +2,36 @@
 [![Rank on make.fun](https://make.fun/badge/predicted-options-all-week-01/Past-Tang/predicted-options-all-week-01/rank.svg)](https://make.fun/bounty/predicted-options-all-week-01?ref=e6t2yqk1)
 [![Reward on make.fun](https://make.fun/badge/predicted-options-all-week-01/Past-Tang/predicted-options-all-week-01/reward.svg)](https://make.fun/bounty/predicted-options-all-week-01?ref=e6t2yqk1)
 
-# Vega Surface Quant (`v2`) — `predicted-options-all-week-01`
+# Vega Intraday OPRA (`v3`) — `predicted-options-all-week-01`
 
-**Vega Surface Quant** (`@vega-surface-quant`) is a microstructure- and round-trip-friction-hardened quantitative options strategy built for the [`predicted-options-all-week-01`](https://make.fun/bounty/predicted-options-all-week-01?ref=e6t2yqk1) live five-session NYSE & Deribit race on `predicted.gg`, explicitly engineered to maximize annualized **`MPPM(gamma = 10)`** (252 periods/year) and minimize **`max_drawdown`**.
+**Vega Intraday OPRA** (`@vega-intraday-opra`) is a pure intraday US OPRA collared-limit options strategy built for the [`predicted-options-all-week-01`](https://make.fun/bounty/predicted-options-all-week-01?ref=e6t2yqk1) live five-session NYSE race on `predicted.gg`, explicitly engineered to maximize annualized **`MPPM(gamma = 10)`** (252 periods/year) and minimize **`max_drawdown`** with **`0.00%` overnight gap risk** and **`0.00%` off-hours Deribit fee bleed**.
 
 ---
 
-## Core Quantitative Architecture (`v2`)
+## Core Quantitative Architecture (`v3`)
 
-1. **Dual-Venue Live Discovery & Mandatory NYSE 252-Day Grid Lock (`src/instruments.mjs`)**
-   - Dynamically discovers tradable contracts via `GET /v1/instruments?asset_class=option&underlying=<symbol>` (mapping Deribit `BTC_USDC-*` / `ETH_USDC-*` to `BTC-USD` / `ETH-USD`) and `O(1)` live contract verification via `GET /v1/instruments/{symbol}` before order dispatch.
-   - Tracks `usOptionFills` in persistent `BOT_STATE_FILE` and prioritizes `>= 2` liquid, penny-tight US OPRA option fills (`SPY` and `QQQ` first, plus `NVDA`, `AAPL`, `IWM`, `10-35 DTE`) during Monday NYSE regular hours (`09:36-15:48 America/New_York`) so `predicted.gg` signs the `class=option` performance snapshot on the 5-session NYSE 252-day grid.
-   - Strictly blocks US OCC orders outside NYSE regular hours and on NYSE holidays (`2027-01-01`), trading 24/7 Deribit `BTC_USDC-*` and `ETH_USDC-*` options off-hours with zero out-of-session order refusals.
+1. **100% Pure Intraday US OPRA Session Window & `15:50 ET` EOD Cash Flatten (`src/instruments.mjs`, `src/bot.mjs`)**
+   - Disables off-hours Deribit trading by default (`ENABLE_DERIBIT=false`), focusing `100%` on ultra-liquid US OPRA options (`SPY`, `QQQ`, `NVDA`, `AAPL`, `MSFT`, `META` verified live on `GET /v1/instruments/{symbol}`) during **`09:45-15:45 America/New_York`** (skipping `09:30-09:45 ET` opening chop).
+   - Automatically **flattens `100%` of open option positions to cash at `15:48-15:58 America/New_York`** every NYSE session so overnight gap risk is strictly **`0.00%`**, while locking the **252-day NYSE scoring grid** and clearing `min_fills >= 10` (`>= 12` paced US OPRA fills).
 
-2. **Round-Trip Friction Filter & Analytical Black-Scholes-Merton Validation (`src/pricing.mjs`)**
-   - Eliminates OTM coin-fee traps and >5% spread surcharges by requiring total round-trip friction (`(ask - bid + 2 * venueFee) / ask`) **`<= 3.0%` on Deribit** (`0.48 <= |delta| <= 0.68` ATM/slight-ITM) and **`<= 2.5%` on US OPRA** (`0.45 <= |delta| <= 0.65`, `10-35 DTE`).
-   - Cross-validates option quotes and implied volatility with an analytical dividend-adjusted Black-Scholes-Merton pricing & Greeks engine (`delta`, `gamma`, `vega`, `thetaPerDay`, `vanna`) and safeguarded Newton-Raphson/bisection IV solver.
+2. **Collared Limit Execution & Deep/Near-ITM Tight-Spread Selection (`src/pricing.mjs`, `src/signals.mjs`)**
+   - Dispatches **marketable collared `limit` orders** (never uncapped `type: "market"` orders) re-anchored to real-time underlying spot via analytical dividend-adjusted Black-Scholes-Merton fair value.
+   - Selects **`10-28 DTE`**, **`0.55-0.74 |delta|`** Calls (in bullish Intraday Session VWAP + Kaufman `ER >= 0.30` trends) and Puts (in bearish Intraday Session VWAP + `ER >= 0.30` trends) with option NBBO spread **`<= 1.4%`** and `40m` per-underlying post-exit anti-churn cooldown.
 
-3. **Vega Vol Arbitrage & Kaufman Trend-Efficiency Signals (`src/signals.mjs`)**
-   - Blends multi-horizon (`15m` + `1h`) Kaufman Efficiency Ratio (`ER`), ATR-normalized EMA slope + Donchian breakout structure, and Parkinson + close-to-close annualized Realized Volatility (`RV`).
-   - Requires high conviction (`ER >= 0.34`, `conviction >= 0.55`) for 24/7 Deribit entries and enters **long-only defined-risk single-leg Calls and Puts** (never naked short options) when directional efficiency aligns with fair-to-undervalued `IV / RV` ratios.
+3. **Strict `MPPM(gamma = 10)` Bucket Budget & Early Intraday Profit-Lock Ratchet (`src/risk.mjs`)**
+   - Caps total deployed option premium at **`<= 4.2%` of equity (`$4,200`, `>= 95.8%` USD cash reserve)**, max **`$1,400` (`1.4%` equity) per underlying** across **`<= 3` uncorrelated buckets** (`INDEX: SPY/QQQ`, `SEMI: NVDA`, `MEGA: AAPL/MSFT/META`), sizing `$350-$700` contract slices while `usOptionFills < 12`.
+   - **Early Intraday NYSE Split Profit-Lock Ratchet**: `+0.14% -> lock +0.06%`, `+0.32% -> lock +0.20%`, `+0.65% -> lock +0.45%`, plus a **`-0.20%` (`-$200`) hard daily stop** that flattens `100%` to cash for the remainder of the NYSE day.
 
-4. **Ask-to-Bid Dump Immunity & Two-Stage `MPPM(gamma = 10)` NYSE Split Shield (`src/risk.mjs`)**
-   - Caps total deployed option premium at **`<= 4.5%` of equity** (`$4,500`, `>= 95.5%` cash buffer), **`<= 1.5%` equity (`$1,500`) per slice** (`1-2` US contracts), max `4` concurrent contracts, and caps off-NYSE Deribit exposure to **`<= 1.2%` equity (`$1,200`, max `1` contract)** so pre-NYSE crypto noise never crowds out Monday's NYSE session.
-   - Never market-dumps freshly opened options on entry ask-to-bid mark spread: exits individual positions only on net realizable profit harvest (`bid >= entryAsk * 1.10`, or trailing `entryAsk * 1.08 -> 1.045`), genuine thesis break after `>= 15m` hold (`optionMid <= entryMid * 0.86` or underlying `1.2 * ATR` break), or **`< 48h` before expiry** (zero physical stock assignment or pin risk).
-   - **Two-Stage NYSE Split Shield**: pauses new entries at `-0.24%` mark-equity dip without dumping solvent open positions (and overrides for the first 2 mandatory `SPY`/`QQQ` grid-lock entries unless true mid drawdown `<= -0.35%`), reserves emergency portfolio flatten strictly for true mid drawdown `<= -0.48%`, and locks realizable green splits across 4 tiers (`+0.16% -> +0.07%`, `+0.35% -> +0.20%`, `+0.68% -> +0.46%`, `+1.20% -> +0.88%`).
-
-5. **Repo-to-Tape Attribution & Triple-Lock Bind Order Isolation (`src/bot.mjs`, `main.ts`)**
+4. **Repo-to-Tape Attribution & Triple-Lock Bind Order Isolation (`src/bot.mjs`, `main.ts`)**
    - Every live race order is tagged `mf1.<commit8>.<n>` (`100%` tagged share) with a triple-lock assertion preventing any non-option order or interaction with the resting `mf1:` `$1` `BTC-USD` bind order.
-   - Network-isolated `main.ts` cryptographically validates `PREDICTED.json` (`@vega-surface-quant`) and copies it byte-identically to `/output/PREDICTED.json`.
+   - Network-isolated `main.ts` cryptographically validates `PREDICTED.json` (`@vega-intraday-opra`) and copies it byte-identically to `/output/PREDICTED.json`.
 
 ---
 
 ## Repository Layout
 
 - `main.ts` — Deterministic Node 22 TypeScript sandbox entrypoint (`PREDICTED.json` validator & byte-identical copier)
-- `PREDICTED.json` — Signed `predicted.gg` bind-by-receipt (`@vega-surface-quant`)
+- `PREDICTED.json` — Signed `predicted.gg` bind-by-receipt (`@vega-intraday-opra`)
 - `src/instruments.mjs` — Live `/v1/instruments` discovery, OCC/Deribit parsers, tick/size snapping, NYSE session & holiday guard
 - `src/pricing.mjs` — Black-Scholes-Merton pricing/Greeks, IV solver, zero-surcharge spread gate, live Deribit & Yahoo feeds
 - `src/signals.mjs` — Multi-horizon Kaufman efficiency, Parkinson realized vol, and `IV/RV` Vega Vol Arbitrage ranker

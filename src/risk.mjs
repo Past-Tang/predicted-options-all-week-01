@@ -1,51 +1,47 @@
 // Ultra-Disciplined MPPM(gamma=10) Risk Budget, 4-Tier NYSE Split Profit-Lock Ratchet,
 // and Defined-Risk Long Option Lifecycle Manager for Vega Vol Arbitrage.
 
-import { hoursToExpiry, snapQtyToIncrement } from './instruments.mjs';
+import { hoursToExpiry, resolveUsCorrelationBucket, snapQtyToIncrement } from './instruments.mjs';
 import { evaluateSpreadGate } from './pricing.mjs';
 
 export const RISK_DEFAULTS = Object.freeze({
-  maxTotalPremiumFrac: 0.045,       // <= 4.5% total equity ($4,500) deployed in options (>= 95.5% cash buffer!)
-  maxPerContractFrac: 0.015,        // <= 1.5% equity ($1,500) per option slice (1-2 US contracts)
-  offNyseMaxDeribitFrac: 0.012,     // <= 1.2% equity ($1,200) off-NYSE Deribit cap so crypto never locks out NYSE!
-  offNyseMaxDeribitContracts: 1,    // Max 1 concurrent Deribit option contract off-NYSE (and while usOptionFills < 2)
+  maxTotalPremiumFrac: 0.042,       // <= 4.2% total equity ($4,200) deployed (>= 95.8% USD cash reserve!)
+  maxPerContractFrac: 0.014,        // <= 1.4% equity ($1,400) max per underlying across <= 3 uncorrelated buckets
+  pacingSliceMinUsd: 350,           // $350-$700 target slice while usOptionFills < 12
+  pacingSliceMaxUsd: 700,           // Paces >= 12 clean tagged fills naturally
+  offNyseMaxDeribitFrac: 0.0,       // 0.0% off-NYSE Deribit default (100% pure intraday US OPRA!)
+  offNyseMaxDeribitContracts: 0,    // 0 off-hours Deribit contracts by default
   maxDailyThetaBleedFrac: 0.0012,   // Cap aggregate portfolio theta decay at <= 0.12% of equity/day
-  maxConcurrentPositions: 4,        // Max 4 concurrent single-leg long contracts
-  targetUsMinFills: 2,              // Execute >= 2 liquid SPY/QQQ US listed option fills on Monday Dec 28
-  targetWeeklyMinFills: 12,         // Pace >= 12 valid option fills across the 5 NYSE sessions (hard gate >= 10)
-  minExpiryCloseHours: 48,          // Auto-close any contract < 48h before expiry (zero assignment/pin risk!)
-  minHoldMinutesForStop: 15,        // >= 15m minimum hold before thesis-break stop (never dump ask-to-bid spread!)
-  realizableTakeProfitMult: 1.10,   // Net realizable profit harvest: bid >= entryAsk * 1.10 (+10.0% bid over entryAsk)
-  realizableTrailActivateMult: 1.08,// Activate trailing profit lock once bid >= entryAsk * 1.08
-  realizableTrailFloorMult: 1.045,  // Lock bid >= entryAsk * 1.045 once +8% bid-over-ask reached
-  midThesisStopMult: 0.86,          // Genuine thesis break: optionMid <= entryMid * 0.86 (-14% true mid drop)
-  underlyingAtrBreakMult: 1.2,      // Underlying breaks 1.2 * ATR against direction after >= 15m minimum hold
-  dailyMarkPausePct: -0.0024,       // Stage 1 (-0.24% mark equity): pause new entries ONLY (never market-dump!)
-  usMandatoryMidOverridePct: -0.0035,// Allow first 2 mandatory US SPY/QQQ fills unless true mid drawdown <= -0.35%
-  dailyEmergencyMidFlattenPct: -0.0048, // Stage 2 (-0.48% true mid drawdown): emergency portfolio flatten
+  maxConcurrentPositions: 3,        // Max 3 concurrent uncorrelated buckets (INDEX, SEMI, MEGA)
+  postExitCooldownMs: 40 * 60_000,  // 40m per-underlying anti-churn cooldown after any exit
+  targetUsMinFills: 12,             // Pace >= 12 US OPRA fills (satisfies min_fills >= 10 + locks 252-day NYSE grid!)
+  targetWeeklyMinFills: 12,         // >= 12 valid option fills across the week
+  minExpiryCloseHours: 48,          // Auto-close any contract < 48h before expiry
+  minHoldMinutesForStop: 12,        // >= 12m minimum hold before thesis-break stop
+  realizableTakeProfitMult: 1.09,   // Net realizable intraday harvest: bid >= entryAsk * 1.09
+  realizableTrailActivateMult: 1.065,// Activate trailing lock once bid >= entryAsk * 1.065
+  realizableTrailFloorMult: 1.035,  // Lock bid >= entryAsk * 1.035 once +6.5% bid-over-ask reached
+  midThesisStopMult: 0.88,          // Genuine thesis break: optionMid <= entryMid * 0.88 (-12% true mid drop)
+  underlyingAtrBreakMult: 1.15,     // Underlying breaks 1.15 * ATR against direction
+  dailyHardStopPct: -0.0020,        // -0.20% (-$200) hard daily NYSE split stop -> flatten 100% to cash!
 });
 
-// 4-Tier NYSE-day split profit-lock ratchet tuned for annualized MPPM(gamma=10) & low max_drawdown tie-break.
+// Early 3-Tier Intraday NYSE-day split profit-lock ratchet tuned for annualized MPPM(gamma=10).
 export const NYSE_SPLIT_PROFIT_TIERS = Object.freeze([
-  { peakReturn: 0.0120, lockReturn: 0.0088, label: 'tier4_+1.20%_lock_+0.88%' },
-  { peakReturn: 0.0068, lockReturn: 0.0046, label: 'tier3_+0.68%_lock_+0.46%' },
-  { peakReturn: 0.0035, lockReturn: 0.0020, label: 'tier2_+0.35%_lock_+0.20%' },
-  { peakReturn: 0.0016, lockReturn: 0.0007, label: 'tier1_+0.16%_lock_+0.07%' },
+  { peakReturn: 0.0065, lockReturn: 0.0045, label: 'tier3_+0.65%_lock_+0.45%' },
+  { peakReturn: 0.0032, lockReturn: 0.0020, label: 'tier2_+0.32%_lock_+0.20%' },
+  { peakReturn: 0.0014, lockReturn: 0.0006, label: 'tier1_+0.14%_lock_+0.06%' },
 ]);
 
 /**
- * Two-stage NYSE split shield & 4-tier realizable profit-lock ratchet:
- * - Stage 1 (-0.24% mark-equity change): pause new normal entries ONLY (never market-dump solvent open options
- *   across the spread; and allow first 2 mandatory US SPY/QQQ grid-lock fills unless true mid drawdown <= -0.35%).
- * - Stage 2 (-0.48% true mid-valued drawdown): emergency portfolio flatten & halt.
- * - Green realizable mark-at-bid profit-lock tiers: +0.16%->+0.07%, +0.35%->+0.20%, +0.68%->+0.46%, +1.20%->+0.88%.
+ * Intraday NYSE split profit-lock ratchet & -0.20% (-$200) hard daily stop:
+ * - Tiers: +0.14% -> lock +0.06%, +0.32% -> lock +0.20%, +0.65% -> lock +0.45%.
+ * - Hard daily stop: -0.20% (-$200) -> flatten 100% to cash for the rest of the NYSE session.
  */
 export function evaluateNyseDaySplitRisk({
   nyseSplitKey,
   currentEquity,
   trueMidEquity = currentEquity,
-  nyseEntryOpen = false,
-  usOptionFills = 0,
   dayState = null,
   cfg = RISK_DEFAULTS,
 }) {
@@ -63,7 +59,7 @@ export function evaluateNyseDaySplitRisk({
           openEquity: markEq,
           peakEquity: markEq,
           profitLocked: false,
-          emergencyFlattened: false,
+          hardStopped: false,
           haltReason: null,
         };
 
@@ -83,34 +79,19 @@ export function evaluateNyseDaySplitRisk({
     }
   }
 
-  if (!state.profitLocked && !state.emergencyFlattened) {
-    if (trueMidDayReturn <= cfg.dailyEmergencyMidFlattenPct) {
-      state.emergencyFlattened = true;
-      state.haltReason = `emergency_true_mid_flatten_${(trueMidDayReturn * 100).toFixed(3)}pct`;
+  if (!state.profitLocked && !state.hardStopped) {
+    if (trueMidDayReturn <= cfg.dailyHardStopPct || dayReturn <= cfg.dailyHardStopPct - 0.0004) {
+      state.hardStopped = true;
+      state.haltReason = `daily_hard_stop_${(Math.min(dayReturn, trueMidDayReturn) * 100).toFixed(3)}pct`;
     } else if (activeTier && dayReturn <= activeTier.lockReturn) {
       state.profitLocked = true;
       state.haltReason = `profit_lock_ratchet_${activeTier.label}_at_${(dayReturn * 100).toFixed(3)}pct`;
     }
   }
 
-  const flattenPositions = Boolean(state.emergencyFlattened || state.profitLocked);
-  const markSoftPaused = dayReturn <= cfg.dailyMarkPausePct;
-  const haltNewEntries = flattenPositions || markSoftPaused;
-
-  // Never let pre-09:30 NY crypto mark noise block Monday's first 2 mandatory US SPY/QQQ grid-lock entries
-  // unless true mid-valued drawdown reaches <= -0.35% or emergency flatten triggered.
-  const allowMandatoryUsGridEntries =
-    !flattenPositions &&
-    markSoftPaused &&
-    nyseEntryOpen &&
-    usOptionFills < cfg.targetUsMinFills &&
-    trueMidDayReturn > cfg.usMandatoryMidOverridePct;
-
-  const reason = flattenPositions
-    ? state.haltReason
-    : markSoftPaused
-      ? `stage1_mark_pause_${(dayReturn * 100).toFixed(3)}pct_no_dump`
-      : 'ok';
+  const flattenPositions = Boolean(state.hardStopped || state.profitLocked);
+  const haltNewEntries = flattenPositions;
+  const reason = flattenPositions ? state.haltReason : 'ok';
 
   return {
     dayState: state,
@@ -118,9 +99,8 @@ export function evaluateNyseDaySplitRisk({
     trueMidDayReturn,
     peakReturn,
     activeTier,
-    lockedFloor: activeTier ? activeTier.lockReturn : cfg.dailyMarkPausePct,
+    lockedFloor: activeTier ? activeTier.lockReturn : cfg.dailyHardStopPct,
     haltNewEntries,
-    allowMandatoryUsGridEntries,
     flattenPositions,
     reason,
   };
@@ -128,11 +108,7 @@ export function evaluateNyseDaySplitRisk({
 
 /**
  * Evaluate whether an open long option position should exit.
- * Eliminates ask-to-bid hair-trigger market dumps: exits ONLY on
- * (a) net realizable profit harvest (`bid >= entryAsk * 1.10`, or trail `entryAsk * 1.08 -> entryAsk * 1.045`),
- * (b) genuine mid/underlying thesis break after >= 15m hold (`optionMid <= entryMid * 0.86` or underlying `1.2 * ATR` break),
- * (c) `< 48h` remaining to expiry (zero assignment/pin risk), or
- * (d) portfolio-level green ratchet lock / `-0.48%` true-mid emergency flatten.
+ * Flattens 100% of open positions to cash during `15:48-15:58 ET` (`nyseEodFlatten = true`) for 0.00% overnight gap risk.
  */
 export function evaluatePositionExit({
   contract,
@@ -141,6 +117,7 @@ export function evaluatePositionExit({
   quote,
   regime = null,
   nyseExitOpen = false,
+  nyseEodFlatten = false,
   forceDayFlatten = false,
   forceDayReason = '',
   cfg = RISK_DEFAULTS,
@@ -153,6 +130,18 @@ export function evaluatePositionExit({
   // Never send a US OCC option close outside NYSE regular hours (zero refused orders!).
   if (contract.venue === 'ALPACA_OPRA' && !nyseExitOpen) {
     return { shouldExit: false, reason: 'us_session_closed_defer_exit' };
+  }
+
+  // 1. Mandatory 15:48-15:58 ET EOD 100% cash flatten (even if quote spread widened slightly near close!)
+  if (nyseEodFlatten && contract.venue === 'ALPACA_OPRA') {
+    return {
+      shouldExit: true,
+      urgentEod: true,
+      reason: 'nyse_eod_1550_cash_flatten',
+      pnlPct: 0,
+      midPnlPct: 0,
+      updatedMeta: posMeta,
+    };
   }
 
   const remHours = hoursToExpiry(contract.expiryMs, nowMs);
@@ -175,7 +164,7 @@ export function evaluatePositionExit({
   const entryAsk = Number(posMeta.entryAsk ?? posMeta.entryPrice ?? position.avgEntryPrice ?? 0);
   const entryMid = Number(
     posMeta.entryMid ??
-      (entryAsk > 0 ? entryAsk * (1 - 0.5 * Math.min(0.035, spreadCheck.spreadRatio)) : 0),
+      (entryAsk > 0 ? entryAsk * (1 - 0.5 * Math.min(0.025, spreadCheck.spreadRatio)) : 0),
   );
   const openedAtMs = Number(posMeta.openedAtMs ?? nowMs);
   const heldMinutes = Math.max(0, (nowMs - openedAtMs) / 60_000);
@@ -195,10 +184,11 @@ export function evaluatePositionExit({
     peakBidToAskMult,
   };
 
-  // 1. Portfolio green profit-lock ratchet or Stage-2 (-0.48% true mid) emergency flatten
+  // 2. Portfolio green profit-lock ratchet or -0.20% daily hard stop flatten
   if (forceDayFlatten) {
     return {
       shouldExit: true,
+      urgentEod: true,
       reason: `nyse_split_shield:${forceDayReason}`,
       pnlPct: bidToAskMult - 1,
       midPnlPct: midToEntryMidMult - 1,
@@ -206,10 +196,11 @@ export function evaluatePositionExit({
     };
   }
 
-  // 2. Mandatory pre-expiry auto-close (< 48h to expiry -> zero physical assignment or pin risk!)
+  // 3. Mandatory pre-expiry auto-close (< 48h to expiry -> zero physical assignment or pin risk!)
   if (isUrgentExpiry) {
     return {
       shouldExit: true,
+      urgentEod: false,
       reason: `pre_expiry_guard_${remHours.toFixed(1)}h_remaining`,
       pnlPct: bidToAskMult - 1,
       midPnlPct: midToEntryMidMult - 1,
@@ -217,10 +208,11 @@ export function evaluatePositionExit({
     };
   }
 
-  // 3. Net realizable Take-Profit (`bid >= entryAsk * 1.10`)
+  // 4. Net realizable Take-Profit (`bid >= entryAsk * 1.09`)
   if (entryAsk > 0 && bidToAskMult >= cfg.realizableTakeProfitMult) {
     return {
       shouldExit: true,
+      urgentEod: false,
       reason: `realizable_take_profit_+${((bidToAskMult - 1) * 100).toFixed(2)}pct`,
       pnlPct: bidToAskMult - 1,
       midPnlPct: midToEntryMidMult - 1,
@@ -228,13 +220,14 @@ export function evaluatePositionExit({
     };
   }
 
-  // 4. Net realizable Trailing Profit Lock (`bid >= entryAsk * 1.08` -> lock `entryAsk * 1.045`)
+  // 5. Net realizable Trailing Profit Lock (`bid >= entryAsk * 1.065` -> lock `entryAsk * 1.035`)
   if (entryAsk > 0 && peakBidToAskMult >= cfg.realizableTrailActivateMult) {
-    const trailGap = cfg.realizableTrailActivateMult - cfg.realizableTrailFloorMult; // 0.035
+    const trailGap = cfg.realizableTrailActivateMult - cfg.realizableTrailFloorMult; // 0.030
     const floorMult = Math.max(cfg.realizableTrailFloorMult, peakBidToAskMult - trailGap);
     if (bidToAskMult <= floorMult) {
       return {
         shouldExit: true,
+        urgentEod: false,
         reason: `realizable_trail_lock_+${((bidToAskMult - 1) * 100).toFixed(2)}pct_peak_+${((peakBidToAskMult - 1) * 100).toFixed(2)}pct`,
         pnlPct: bidToAskMult - 1,
         midPnlPct: midToEntryMidMult - 1,
@@ -243,11 +236,12 @@ export function evaluatePositionExit({
     }
   }
 
-  // 5. Genuine Mid / Underlying Thesis Break (enforces >= 15m minimum hold so entry ask-bid mark never dumps!)
+  // 6. Genuine Mid / Underlying Thesis Break (enforces >= 12m minimum hold so entry ask-bid mark never dumps!)
   if (heldMinutes >= cfg.minHoldMinutesForStop) {
     if (entryMid > 0 && midToEntryMidMult <= cfg.midThesisStopMult) {
       return {
         shouldExit: true,
+        urgentEod: false,
         reason: `mid_thesis_stop_${((midToEntryMidMult - 1) * 100).toFixed(2)}pct`,
         pnlPct: bidToAskMult - 1,
         midPnlPct: midToEntryMidMult - 1,
@@ -265,6 +259,7 @@ export function evaluatePositionExit({
       if (signedUnderlyingMove <= -cfg.underlyingAtrBreakMult * atrFrac) {
         return {
           shouldExit: true,
+          urgentEod: false,
           reason: `underlying_atr_break_${(signedUnderlyingMove * 100).toFixed(2)}pct`,
           pnlPct: bidToAskMult - 1,
           midPnlPct: midToEntryMidMult - 1,
@@ -284,10 +279,10 @@ export function evaluatePositionExit({
 }
 
 /**
- * Compute conservative defined-risk contract quantity within v2 MPPM(gamma=10) premium caps:
- * - Total deployed premium <= 4.5% of equity ($4,500)
- * - Single position slice <= 1.5% of equity ($1,500, 1-2 US contracts)
- * - Off-NYSE (and pre-US-grid-lock) Deribit cap: <= 1.2% of equity ($1,200) and max 1 Deribit contract!
+ * Compute conservative defined-risk contract quantity within v3 MPPM(gamma=10) premium caps:
+ * - Total deployed premium <= 4.2% of equity ($4,200, >= 95.8% USD cash reserve!)
+ * - Max $1,400 (1.4% equity) per underlying across <= 3 uncorrelated buckets (INDEX, SEMI, MEGA)
+ * - Paces $350-$700 contract slices while usOptionFills < 12 (allowing 1 contract up to $1,400 when 1 unit > $700)
  */
 export function sizeOptionEntry({
   candidate,
@@ -297,7 +292,9 @@ export function sizeOptionEntry({
   openPositionCount,
   openDeribitCount = 0,
   heldUnderlyings = new Set(),
+  heldBuckets = new Set(),
   nyseEntryOpen = false,
+  enableDeribit = false,
   usOptionFills = 0,
   cfg = RISK_DEFAULTS,
 }) {
@@ -306,8 +303,12 @@ export function sizeOptionEntry({
     return { ok: false, reason: 'invalid_equity_or_ask' };
   }
 
+  if (contract.venue === 'DERIBIT' && !enableDeribit) {
+    return { ok: false, reason: 'deribit_disabled_pure_intraday_opra_v3' };
+  }
+
   if (openPositionCount >= cfg.maxConcurrentPositions) {
-    return { ok: false, reason: 'max_concurrent_positions_reached' };
+    return { ok: false, reason: 'max_concurrent_buckets_reached' };
   }
 
   const underlyingKey = contract.underlying;
@@ -315,26 +316,15 @@ export function sizeOptionEntry({
     return { ok: false, reason: `already_holding_${underlyingKey}` };
   }
 
-  const needsUsGridLock = usOptionFills < cfg.targetUsMinFills;
-  const restrictDeribit = contract.venue === 'DERIBIT' && (!nyseEntryOpen || needsUsGridLock);
-
-  if (restrictDeribit && openDeribitCount >= cfg.offNyseMaxDeribitContracts) {
-    return { ok: false, reason: 'off_nyse_deribit_max_1_contract_cap' };
+  const bucketKey =
+    contract.venue === 'ALPACA_OPRA' ? resolveUsCorrelationBucket(underlyingKey) : `CRYPTO:${underlyingKey}`;
+  if (heldBuckets.has(bucketKey)) {
+    return { ok: false, reason: `bucket_already_active_${bucketKey}` };
   }
 
-  const maxTotalUsd = equity * cfg.maxTotalPremiumFrac;
-  const maxPositionUsd = restrictDeribit
-    ? Math.min(equity * cfg.maxPerContractFrac, equity * cfg.offNyseMaxDeribitFrac)
-    : equity * cfg.maxPerContractFrac;
-
-  const remainingTotalUsd = Math.max(0, maxTotalUsd - currentDeployedUsd);
-  const remainingVenueUsd = restrictDeribit
-    ? Math.max(0, equity * cfg.offNyseMaxDeribitFrac - currentDeribitDeployedUsd)
-    : remainingTotalUsd;
-  const remainingPortfolioUsd = Math.min(remainingTotalUsd, remainingVenueUsd);
-
-  const scoreScale = Math.min(1, Math.max(0.72, candidate.totalScore));
-  let desiredUsd = Math.min(maxPositionUsd * scoreScale, remainingPortfolioUsd);
+  const maxTotalUsd = equity * cfg.maxTotalPremiumFrac; // $4,200
+  const maxPositionUsd = Math.min(1400, equity * cfg.maxPerContractFrac); // <= $1,400
+  const remainingPortfolioUsd = Math.max(0, maxTotalUsd - currentDeployedUsd);
 
   const unitCostUsd = quote.ask * contract.multiplier;
   if (!(unitCostUsd > 0)) {
@@ -342,21 +332,33 @@ export function sizeOptionEntry({
   }
 
   const minUnitUsd = contract.minQty * unitCostUsd;
-  if (desiredUsd < minUnitUsd && minUnitUsd <= Math.min(maxPositionUsd, remainingPortfolioUsd)) {
-    desiredUsd = minUnitUsd;
-  }
-
-  let rawQty = desiredUsd / unitCostUsd;
-  if (contract.venue === 'ALPACA_OPRA') {
-    rawQty = Math.min(rawQty, 2); // 1-2 contracts per US option slice
-  }
-
-  const qtyText = snapQtyToIncrement(rawQty, contract.minQty, contract.qtyIncrement, contract.qtyDecimals);
-  if (!qtyText) {
+  if (minUnitUsd > Math.min(maxPositionUsd, remainingPortfolioUsd) + 1e-6) {
     return {
       ok: false,
       reason: `insufficient_budget_for_min_qty(need=$${minUnitUsd.toFixed(2)},rem=$${remainingPortfolioUsd.toFixed(2)},cap=$${maxPositionUsd.toFixed(2)})`,
     };
+  }
+
+  // While usOptionFills < 12, target $350-$700 calibrated slices (or 1 whole contract if 1 contract costs $700..$1,400)
+  const pacingActive = usOptionFills < cfg.targetUsMinFills;
+  let desiredUsd;
+  if (pacingActive) {
+    const sliceCap = Math.max(minUnitUsd, cfg.pacingSliceMaxUsd);
+    desiredUsd = Math.min(maxPositionUsd, remainingPortfolioUsd, sliceCap);
+  } else {
+    const scoreScale = Math.min(1, Math.max(0.70, candidate.totalScore));
+    desiredUsd = Math.min(maxPositionUsd * scoreScale, remainingPortfolioUsd);
+  }
+  desiredUsd = Math.max(minUnitUsd, desiredUsd);
+
+  let rawQty = desiredUsd / unitCostUsd;
+  if (contract.venue === 'ALPACA_OPRA') {
+    rawQty = Math.min(rawQty, pacingActive ? 2 : 3);
+  }
+
+  const qtyText = snapQtyToIncrement(rawQty, contract.minQty, contract.qtyIncrement, contract.qtyDecimals);
+  if (!qtyText) {
+    return { ok: false, reason: 'qty_snap_below_min' };
   }
 
   const qtyNum = Number(qtyText);
@@ -370,6 +372,7 @@ export function sizeOptionEntry({
 
   return {
     ok: true,
+    bucketKey,
     qtyText,
     qtyNum,
     estimatedPremiumUsd,

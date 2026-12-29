@@ -7,6 +7,7 @@ import {
   MAX_DERIBIT_ROUND_TRIP_COST_FRAC,
   MAX_US_ROUND_TRIP_COST_FRAC,
   blackScholesGreeks,
+  computeIntradaySessionVwap,
   computeRoundTripCostFrac,
   dividendYieldForUnderlying,
   evaluateSpreadGate,
@@ -15,12 +16,13 @@ import {
 
 export const DERIBIT_DELTA_MIN = 0.48;
 export const DERIBIT_DELTA_MAX = 0.68;
-export const US_DELTA_MIN = 0.45;
-export const US_DELTA_MAX = 0.65;
+export const US_DELTA_MIN = 0.55;
+export const US_DELTA_MAX = 0.74;
 export const DERIBIT_DTE_MIN_DAYS = 7;
 export const DERIBIT_DTE_MAX_DAYS = 40;
 export const US_DTE_MIN_DAYS = 10;
-export const US_DTE_MAX_DAYS = 35;
+export const US_DTE_MAX_DAYS = 28;
+export const US_MIN_ER = 0.30;
 export const DERIBIT_MIN_ER = 0.34;
 export const DERIBIT_MIN_CONVICTION = 0.55;
 
@@ -172,17 +174,20 @@ export function analyzeUnderlyingRegime({
   const blendedEr = 0.6 * er15 + 0.4 * er1h;
 
   const rawConviction = Math.min(1, Math.abs(compositeTrend) * 0.55 + blendedEr * 0.65);
+  const sessionVwap = computeIntradaySessionVwap(bars15m) ?? emaSlow15;
 
-  // Deribit requires high conviction (ER >= 0.34 AND conviction >= 0.55) to eliminate low-edge crypto chop.
-  // US OPRA during NYSE regular hours uses a responsive trend filter for liquid SPY/QQQ entries.
-  const minTrendZ = isCrypto ? 0.36 : usPriorityMode ? 0.12 : 0.25;
-  const minEr = isCrypto ? DERIBIT_MIN_ER : usPriorityMode ? 0.16 : 0.22;
+  // v3 Intraday OPRA requires Kaufman ER >= 0.30 + aligned intraday Session VWAP + EMA slope.
+  // Deribit (if ever enabled) requires ER >= 0.34 and conviction >= 0.55.
+  const minTrendZ = isCrypto ? 0.36 : 0.20;
+  const minEr = isCrypto ? DERIBIT_MIN_ER : US_MIN_ER;
+  const bullVwapOk = isCrypto ? true : spot >= sessionVwap * 0.9995;
+  const bearVwapOk = isCrypto ? true : spot <= sessionVwap * 1.0005;
 
   let direction = 0;
-  if (compositeTrend >= minTrendZ && blendedEr >= minEr && spot >= emaSlow15 * 0.998) {
-    direction = 1; // Bullish -> Long Call
-  } else if (compositeTrend <= -minTrendZ && blendedEr >= minEr && spot <= emaSlow15 * 1.002) {
-    direction = -1; // Bearish -> Long Put
+  if (compositeTrend >= minTrendZ && blendedEr >= minEr && spot >= emaSlow15 * 0.999 && bullVwapOk) {
+    direction = 1; // Bullish VWAP + ER >= 0.30 -> Long Call
+  } else if (compositeTrend <= -minTrendZ && blendedEr >= minEr && spot <= emaSlow15 * 1.001 && bearVwapOk) {
+    direction = -1; // Bearish VWAP + ER >= 0.30 -> Long Put
   }
 
   if (isCrypto && rawConviction < DERIBIT_MIN_CONVICTION) {
@@ -194,6 +199,7 @@ export function analyzeUnderlyingRegime({
     venue,
     ready: true,
     spot,
+    sessionVwap,
     direction,
     desiredOptionType: direction > 0 ? 'call' : direction < 0 ? 'put' : null,
     conviction: direction === 0 ? 0 : rawConviction,
@@ -329,24 +335,28 @@ export function rankOptionCandidates({
     const maxAbsIv = contract.venue === 'ALPACA_OPRA' ? (isIndexEtf ? 0.42 : 0.72) : 0.90;
     if (ivToRv > maxIvToRv || solvedIv > maxAbsIv) continue;
 
-    // Component scores in [0, 1]
+    // Component scores in [0, 1]: target deep/near-ITM 0.64 |delta| (0.55..0.74 band) & 10..28 DTE
     const vegaArbScore = Math.max(0, Math.min(1, 1.35 - 0.65 * Math.max(0, ivToRv - 0.75)));
     const frictionScore = Math.max(0, 1 - roundTripCostFrac / maxRoundTripCost);
-    const targetDelta = contract.venue === 'ALPACA_OPRA' ? 0.55 : 0.57;
+    const targetDelta = contract.venue === 'ALPACA_OPRA' ? 0.64 : 0.57;
     const deltaSweetSpotScore = Math.max(0, 1 - Math.abs(absDelta - targetDelta) / 0.14);
-    const targetDte = contract.venue === 'ALPACA_OPRA' ? 18 : 18;
-    const dteSweetSpotScore = Math.max(0, 1 - Math.abs(dte - targetDte) / 22);
+    const targetDte = contract.venue === 'ALPACA_OPRA' ? 15 : 18;
+    const dteSweetSpotScore = Math.max(0, 1 - Math.abs(dte - targetDte) / 18);
+    const pacingSliceBonus =
+      contract.venue === 'ALPACA_OPRA' && usPriorityMode && minOrderCostUsd >= 320 && minOrderCostUsd <= 800
+        ? 0.08
+        : 0.0;
 
     const priorityBoost =
       contract.venue === 'ALPACA_OPRA'
-        ? (usPriorityMode ? (isPrimaryUs ? 0.45 : 0.28) : (isPrimaryUs ? 0.12 : 0.04))
+        ? (usPriorityMode ? (isPrimaryUs ? 0.36 : 0.28) : (isPrimaryUs ? 0.12 : 0.05)) + pacingSliceBonus
         : 0.0;
 
     const totalScore =
       regime.conviction * 0.36 +
       frictionScore * 0.28 +
-      vegaArbScore * 0.22 +
-      deltaSweetSpotScore * 0.09 +
+      vegaArbScore * 0.20 +
+      deltaSweetSpotScore * 0.11 +
       dteSweetSpotScore * 0.05 +
       priorityBoost;
 
@@ -362,6 +372,7 @@ export function rankOptionCandidates({
         roundTripCostFrac,
       },
       spot,
+      realtimeBsmMid: bsm.price,
       dte,
       remHours,
       iv: solvedIv,

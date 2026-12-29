@@ -13,16 +13,20 @@ import {
   OptionInstrumentRegistry,
   buildStandardFridayOccCandidates,
   formatOccSymbol,
+  isNyseEodFlattenWindow,
   isNyseRegularEntryWindow,
   normalizePredictedUnderlying,
   parseDeribitSymbol,
   parseOccSymbol,
   resolveNyseSplitKey,
+  resolveUsCorrelationBucket,
   snapPriceToIncrement,
   snapQtyToIncrement,
 } from '../src/instruments.mjs';
 import {
   blackScholesGreeks,
+  buildCollaredLimitPrice,
+  computeIntradaySessionVwap,
   computeRoundTripCostFrac,
   dividendYieldForUnderlying,
   estimateOptionFeeUsd,
@@ -68,7 +72,7 @@ test('main.ts validates PREDICTED.json bind receipt and produces byte-identical 
   const repoDir = resolve('.');
   const rawPredicted = readFileSync(join(repoDir, 'PREDICTED.json'));
   const doc = validatePredictedBindBytes(rawPredicted, '01a26057-3570-7341-bba7-db4fc684b2f8');
-  assert.equal(doc.handle, 'vega-surface-quant');
+  assert.equal(doc.handle, 'vega-intraday-opra');
   assert.equal(doc.order.symbol, 'BTC-USD');
   assert.equal(doc.order.limit_price, '1');
   assert.equal(doc.order.filled_qty, '0');
@@ -129,14 +133,25 @@ test('OCC & Deribit contract parsers, underlying normalizer, and NYSE regular-se
 
   // Sunday Dec 27, 2026 19:50 UTC -> closed
   assert.equal(isNyseRegularEntryWindow(Date.UTC(2026, 11, 27, 19, 50, 0)), false);
-  // Monday Dec 28, 2026 15:00 UTC (10:00 ET) -> OPEN
-  assert.equal(isNyseRegularEntryWindow(Date.UTC(2026, 11, 28, 15, 0, 0)), true);
-  // Monday Dec 28, 2026 14:32 UTC (09:32 ET, first 6 min opening auction) -> gated false until 09:36 ET
-  assert.equal(isNyseRegularEntryWindow(Date.UTC(2026, 11, 28, 14, 32, 0)), false);
+  // Tuesday Dec 29, 2026 14:38 UTC (09:38 ET, opening chop before 09:45 ET) -> gated FALSE
+  assert.equal(isNyseRegularEntryWindow(Date.UTC(2026, 11, 29, 14, 38, 0)), false);
+  // Tuesday Dec 29, 2026 15:00 UTC (10:00 ET) -> OPEN
+  assert.equal(isNyseRegularEntryWindow(Date.UTC(2026, 11, 29, 15, 0, 0)), true);
+  // Tuesday Dec 29, 2026 20:50 UTC (15:50 ET) -> entry CLOSED, EOD 100% cash flatten OPEN!
+  assert.equal(isNyseRegularEntryWindow(Date.UTC(2026, 11, 29, 20, 50, 0)), false);
+  assert.equal(isNyseEodFlattenWindow(Date.UTC(2026, 11, 29, 20, 50, 0)), true);
   // Friday Jan 1, 2027 16:00 UTC (11:00 ET, New Year's Day NYSE holiday) -> CLOSED
   assert.equal(isNyseRegularEntryWindow(Date.UTC(2027, 0, 1, 16, 0, 0)), false);
   // Split mapping rolls Friday Jan 1 into Monday Jan 4 split
   assert.equal(resolveNyseSplitKey(Date.UTC(2027, 0, 1, 16, 0, 0)), '2027-01-04');
+
+  // Uncorrelated bucket mapping
+  assert.equal(resolveUsCorrelationBucket('SPY'), 'INDEX');
+  assert.equal(resolveUsCorrelationBucket('QQQ'), 'INDEX');
+  assert.equal(resolveUsCorrelationBucket('NVDA'), 'SEMI');
+  assert.equal(resolveUsCorrelationBucket('AAPL'), 'MEGA');
+  assert.equal(resolveUsCorrelationBucket('MSFT'), 'MEGA');
+  assert.equal(resolveUsCorrelationBucket('META'), 'MEGA');
 });
 
 test('Black-Scholes-Merton pricing, put-call parity, IV solver round-trip, and 4.2% zero-surcharge spread gate', () => {
@@ -164,147 +179,128 @@ test('Black-Scholes-Merton pricing, put-call parity, IV solver round-trip, and 4
   });
   assert.ok(Math.abs(solved - sigma) < 1e-4);
 
-  // Spread gate: 4.1% passes, 4.5% fails (> 4.2% zero-surcharge cap), $0.05 spread on $2.50 US option (2.0%) passes
+  // Spread gate: v3 US OPRA requires <= 1.4% NBBO spread (1.33% passes, 2.01% fails)
+  assert.equal(evaluateSpreadGate({ bid: 5.96, ask: 6.04, venue: 'ALPACA_OPRA' }).ok, true);
+  assert.equal(evaluateSpreadGate({ bid: 5.90, ask: 6.02, venue: 'ALPACA_OPRA' }).ok, false);
   assert.equal(evaluateSpreadGate({ bid: 980, ask: 1020, venue: 'DERIBIT' }).ok, true);
-  assert.equal(evaluateSpreadGate({ bid: 975, ask: 1025, venue: 'DERIBIT' }).ok, false);
-  assert.equal(evaluateSpreadGate({ bid: 5.14, ask: 5.20, venue: 'ALPACA_OPRA' }).ok, true);
+
+  // Marketable collared limit pricing
+  const buyLim = buildCollaredLimitPrice({ side: 'buy', bid: 5.96, ask: 6.04, priceIncrement: 0.01 });
+  const sellLim = buildCollaredLimitPrice({ side: 'sell', bid: 5.96, ask: 6.04, priceIncrement: 0.01, urgentEod: true });
+  assert.ok(Number(buyLim) >= 6.04 && Number(buyLim) <= 6.20);
+  assert.ok(Number(sellLim) <= 5.96 && Number(sellLim) >= 5.50);
 });
 
-test('v2 microstructure: round-trip friction filter, off-NYSE Deribit cap, no ask-to-bid dumps, and two-stage shield', () => {
-  // 1. Round-trip friction filter rejects OTM Deribit coin-fee traps (> 3.0%) and accepts tight ATM Deribit & US SPY/QQQ
+test('v3 pure intraday OPRA: Deribit disabled, <=4.2% 3-bucket budget, 15:50 ET EOD flatten, early ratchet & -0.20% stop', () => {
+  // 1. Round-trip friction filter rejects OTM traps and accepts tight US OPRA options
   const otmEthTrap = computeRoundTripCostFrac({
     venue: 'DERIBIT',
     bid: 70.0,
     ask: 72.7,
     underlyingPrice: 1650,
   });
-  assert.ok(otmEthTrap > 0.030); // ~5.08% > 3.0% -> rejected!
-
-  const atmBtcClean = computeRoundTripCostFrac({
-    venue: 'DERIBIT',
-    bid: 2380,
-    ask: 2405,
-    underlyingPrice: 50_000,
-  });
-  assert.ok(atmBtcClean <= 0.030); // ~2.28% <= 3.0% -> accepted!
+  assert.ok(otmEthTrap > 0.030);
 
   const spyTight = computeRoundTripCostFrac({
     venue: 'ALPACA_OPRA',
     bid: 8.96,
     ask: 9.00,
     underlyingPrice: 740,
-    qty: 2,
+    qty: 1,
   });
-  assert.ok(spyTight <= 0.025); // ~0.60% <= 2.5% -> accepted!
+  assert.ok(spyTight <= 0.022);
 
-  // 2. Two-stage NYSE split shield:
-  // Stage 1 (-0.25% mark equity, -0.04% true mid): pauses normal entries WITHOUT market-dumping,
-  // and allows mandatory first 2 US SPY/QQQ grid-lock fills once NYSE opens!
-  let split = evaluateNyseDaySplitRisk({ nyseSplitKey: '2026-12-28', currentEquity: 100_000, trueMidEquity: 100_000 });
-  const stage1 = evaluateNyseDaySplitRisk({
-    nyseSplitKey: '2026-12-28',
-    currentEquity: 99_750, // -0.25% mark-at-bid
-    trueMidEquity: 99_960, // -0.04% true mid
-    nyseEntryOpen: true,
-    usOptionFills: 0,
+  // 2. Early 3-tier intraday NYSE split ratchet (+0.14%->+0.06%, +0.32%->+0.20%, +0.65%->+0.45%) & -0.20% hard stop
+  let split = evaluateNyseDaySplitRisk({ nyseSplitKey: '2026-12-29', currentEquity: 100_000 });
+  split = evaluateNyseDaySplitRisk({
+    nyseSplitKey: '2026-12-29',
+    currentEquity: 100_160, // +0.16% -> activates Tier 1 (+0.14% -> lock +0.06%)
     dayState: split.dayState,
   });
-  assert.equal(stage1.flattenPositions, false);
-  assert.equal(stage1.haltNewEntries, true);
-  assert.equal(stage1.allowMandatoryUsGridEntries, true);
+  assert.equal(split.flattenPositions, false);
+  assert.equal(split.lockedFloor, 0.0006);
 
-  // Stage 2 (-0.50% true mid drawdown): triggers emergency portfolio flatten
-  const stage2 = evaluateNyseDaySplitRisk({
-    nyseSplitKey: '2026-12-28',
-    currentEquity: 99_400,
-    trueMidEquity: 99_490, // -0.51% <= -0.48%
-    nyseEntryOpen: true,
-    usOptionFills: 0,
-    dayState: stage1.dayState,
-  });
-  assert.equal(stage2.flattenPositions, true);
-
-  // 4-tier green realizable profit-lock ratchet: peak +0.40% locks +0.20% floor
-  let greenSplit = evaluateNyseDaySplitRisk({ nyseSplitKey: '2026-12-29', currentEquity: 100_000 });
-  greenSplit = evaluateNyseDaySplitRisk({
+  const lockedTier1 = evaluateNyseDaySplitRisk({
     nyseSplitKey: '2026-12-29',
-    currentEquity: 100_400,
-    dayState: greenSplit.dayState,
+    currentEquity: 100_055, // +0.055% <= +0.06% locked floor -> flattens 100% to cash!
+    dayState: split.dayState,
   });
-  assert.equal(greenSplit.flattenPositions, false);
-  const lockedGreen = evaluateNyseDaySplitRisk({
-    nyseSplitKey: '2026-12-29',
-    currentEquity: 100_190,
-    dayState: greenSplit.dayState,
-  });
-  assert.equal(lockedGreen.flattenPositions, true);
+  assert.equal(lockedTier1.flattenPositions, true);
+  assert.equal(lockedTier1.haltNewEntries, true);
 
-  // 3. Position exits: NEVER market-dump freshly opened option on ask-to-bid spread; < 48h expiry closes cleanly
-  const openNowMs = Date.UTC(2027, 0, 5, 15, 0, 0);
-  const activeDeribit = parseDeribitSymbol('BTC_USDC-29JAN27-50000-C');
-  const freshHold = evaluatePositionExit({
-    contract: activeDeribit,
-    position: { qty: 0.4, avgEntryPrice: 2405 },
-    posMeta: { entryAsk: 2405, entryMid: 2392.5, entrySpot: 50_000, entryAtr: 0.008, openedAtMs: openNowMs - 5 * 60_000 },
-    quote: { bid: 2360, ask: 2395, underlyingPrice: 49_960 }, // bid is -1.87% below entryAsk, held 5m
-    nowMs: openNowMs,
+  let lossSplit = evaluateNyseDaySplitRisk({ nyseSplitKey: '2026-12-30', currentEquity: 100_000 });
+  lossSplit = evaluateNyseDaySplitRisk({
+    nyseSplitKey: '2026-12-30',
+    currentEquity: 99_790,
+    trueMidEquity: 99_795, // -0.205% <= -0.20% hard daily stop -> flattens 100% to cash!
+    dayState: lossSplit.dayState,
   });
-  assert.equal(freshHold.shouldExit, false);
+  assert.equal(lossSplit.flattenPositions, true);
 
-  // Realizable take-profit fires when bid >= entryAsk * 1.10
-  const realizableTp = evaluatePositionExit({
-    contract: activeDeribit,
-    position: { qty: 0.4, avgEntryPrice: 2405 },
-    posMeta: { entryAsk: 2405, entryMid: 2392.5, openedAtMs: openNowMs - 25 * 60_000 },
-    quote: { bid: 2650, ask: 2680, underlyingPrice: 50_600 },
-    nowMs: openNowMs,
+  // 3. Mandatory 15:48-15:58 ET EOD 100% cash flatten (0.00% overnight gap risk!)
+  const eodMs = Date.UTC(2026, 11, 29, 20, 50, 0); // 15:50 ET
+  const spyOpt = parseOccSymbol('SPY270115C00735000');
+  const eodExit = evaluatePositionExit({
+    contract: spyOpt,
+    position: { qty: 1, avgEntryPrice: 9.20 },
+    posMeta: { entryAsk: 9.20, entryMid: 9.18, openedAtMs: eodMs - 3600_000 },
+    quote: { bid: 9.25, ask: 9.30 },
+    nyseExitOpen: true,
+    nyseEodFlatten: true,
+    nowMs: eodMs,
   });
-  assert.equal(realizableTp.shouldExit, true);
-  assert.match(realizableTp.reason, /realizable_take_profit/);
+  assert.equal(eodExit.shouldExit, true);
+  assert.equal(eodExit.urgentEod, true);
+  assert.equal(eodExit.reason, 'nyse_eod_1550_cash_flatten');
 
-  // Pre-expiry < 48h auto-close check (44h remaining < 48h cutoff)
-  const preExpMs = Date.UTC(2027, 0, 13, 12, 0, 0);
-  const expiringDeribit = parseDeribitSymbol('BTC_USDC-15JAN27-50000-C'); // expires Jan 15 08:00 UTC (44h left)
-  const exitRes = evaluatePositionExit({
-    contract: expiringDeribit,
-    position: { qty: 0.4, avgEntryPrice: 1200 },
-    posMeta: { entryAsk: 1200, entryMid: 1190, openedAtMs: preExpMs - 7200_000 },
-    quote: { bid: 1210, ask: 1230 },
-    nowMs: preExpMs,
-  });
-  assert.equal(exitRes.shouldExit, true);
-  assert.match(exitRes.reason, /pre_expiry_guard/);
-
-  // 4. Off-NYSE Deribit sizing cap: <= 1.2% equity ($1,200) and max 1 contract off-NYSE
-  const cand = {
-    contract: activeDeribit,
-    quote: { bid: 2380, ask: 2400, mid: 2390, spreadRatio: 0.0083 },
-    totalScore: 0.95,
-  };
-  const sizedOffNyse = sizeOptionEntry({
-    candidate: cand,
+  // 4. Deribit disabled by default + 3-bucket deduplication (INDEX: SPY blocks QQQ; <= $1,400/underlying; <= $4,200 total)
+  const deribitBlocked = sizeOptionEntry({
+    candidate: {
+      contract: parseDeribitSymbol('BTC_USDC-29JAN27-50000-C'),
+      quote: { bid: 2380, ask: 2400, mid: 2390 },
+      totalScore: 0.95,
+    },
     equity: 100_000,
     currentDeployedUsd: 0,
-    currentDeribitDeployedUsd: 0,
     openPositionCount: 0,
-    openDeribitCount: 0,
-    nyseEntryOpen: false,
-    usOptionFills: 0,
+    enableDeribit: false,
   });
-  assert.equal(sizedOffNyse.ok, true);
-  assert.ok(sizedOffNyse.estimatedPremiumUsd <= 100_000 * RISK_DEFAULTS.offNyseMaxDeribitFrac + 1e-6);
+  assert.equal(deribitBlocked.ok, false);
 
-  const secondDeribitBlocked = sizeOptionEntry({
-    candidate: { ...cand, contract: parseDeribitSymbol('ETH_USDC-29JAN27-1600-C') },
+  const nvdaSliced = sizeOptionEntry({
+    candidate: {
+      contract: parseOccSymbol('NVDA270115C00140000'),
+      quote: { bid: 5.76, ask: 5.80, mid: 5.78 },
+      totalScore: 0.90,
+    },
     equity: 100_000,
-    currentDeployedUsd: sizedOffNyse.estimatedPremiumUsd,
-    currentDeribitDeployedUsd: sizedOffNyse.estimatedPremiumUsd,
-    openPositionCount: 1,
-    openDeribitCount: 1,
-    nyseEntryOpen: false,
+    currentDeployedUsd: 0,
+    openPositionCount: 0,
+    heldUnderlyings: new Set(),
+    heldBuckets: new Set(),
+    nyseEntryOpen: true,
     usOptionFills: 0,
   });
-  assert.equal(secondDeribitBlocked.ok, false);
+  assert.equal(nvdaSliced.ok, true);
+  assert.equal(nvdaSliced.bucketKey, 'SEMI');
+  assert.equal(nvdaSliced.estimatedPremiumUsd, 580); // $580 inside $350-$700 pacing slice!
+
+  const duplicateIndexBlocked = sizeOptionEntry({
+    candidate: {
+      contract: parseOccSymbol('QQQ270115C00675000'),
+      quote: { bid: 9.10, ask: 9.16, mid: 9.13 },
+      totalScore: 0.88,
+    },
+    equity: 100_000,
+    currentDeployedUsd: 900,
+    openPositionCount: 1,
+    heldUnderlyings: new Set(['SPY']),
+    heldBuckets: new Set(['INDEX']),
+    nyseEntryOpen: true,
+    usOptionFills: 1,
+  });
+  assert.equal(duplicateIndexBlocked.ok, false);
+  assert.match(duplicateIndexBlocked.reason, /bucket_already_active_INDEX/);
 
   // Annualized MPPM(gamma=10) math sanity
   const steadyMppm = computeAnnualizedMppm([0.0025, 0.0030, 0.0020, 0.0028, 0.0022], { gamma: 10 });
@@ -312,38 +308,40 @@ test('v2 microstructure: round-trip friction filter, off-NYSE Deribit cap, no as
   assert.equal(computeAnnualizedMppm([0.01, -1.05], { gamma: 10 }), -100);
 });
 
-test('Triple-lock bind protection & dry-run cycle prioritizes US listed option fills on Monday NYSE session with 0 live orders', async () => {
-  // Triple-lock rejects crypto BTC-USD and mf1: bind nonces
+test('Triple-lock collared-limit guard & v3 dry-run selects 0.55..0.74 delta OPRA limit order with 0 live orders', async () => {
+  // Triple-lock rejects crypto BTC-USD, mf1: bind nonces, and raw uncapped market orders!
   assert.throws(() =>
     assertTripleLockOptionOrder({
-      client_order_id: 'mf1:j36teitzoltoaibj4mvelgxbnftfh7ukwbc7e7ko',
+      client_order_id: 'mf1:aofpnof5pbwi43j3ebkmp73jrfextkj7q6wnjmas',
       symbol: 'BTC-USD',
       asset_class: 'crypto',
       side: 'buy',
+      type: 'limit',
+      limit_price: '1',
     }),
   );
   assert.throws(() =>
     assertTripleLockOptionOrder({
       client_order_id: 'mf1.deadbeef.1',
-      symbol: 'BTC-USD',
+      symbol: 'SPY270115C00735000',
       asset_class: 'option',
       side: 'buy',
+      type: 'market',
     }),
   );
 
-  // Simulate Monday Dec 28, 2026 15:30 UTC (10:30 America/New_York regular session) with usOptionFills=0
-  const mondayNyseMs = Date.UTC(2026, 11, 28, 15, 30, 0);
-  const fridayCandidates = buildStandardFridayOccCandidates('IWM', 268, 'call', mondayNyseMs);
-  assert.ok(fridayCandidates.includes('IWM270115C00268000'));
-  assert.ok(estimateOptionFeeUsd({ venue: 'ALPACA_OPRA', spot: 268, optionPrice: 6.0, qty: 2 }) > 1.3);
-  assert.ok(estimateOptionFeeUsd({ venue: 'DERIBIT', spot: 50000, optionPrice: 1200, qty: 0.1 }) <= 1.5 + 1e-9);
+  // Simulate Tuesday Dec 29, 2026 15:30 UTC (10:30 America/New_York, inside 09:45-15:45 ET window)
+  const tuesdayNyseMs = Date.UTC(2026, 11, 29, 15, 30, 0);
+  const fridayCandidates = buildStandardFridayOccCandidates('NVDA', 142, 'call', tuesdayNyseMs);
+  assert.ok(fridayCandidates.length > 0);
+  assert.ok(estimateOptionFeeUsd({ venue: 'ALPACA_OPRA', spot: 142, optionPrice: 6.0, qty: 1 }) >= 1.06);
 
   const client = createPredictedClient({ baseUrl: 'https://api.predicted.gg', apiKey: 'dummy', dryRun: true });
   const registry = new OptionInstrumentRegistry({
     apiFetch: async (path) => {
-      if (path.includes('IWM270115C00278000')) {
+      if (path.includes('NVDA270115C00144000')) {
         return {
-          symbol: 'IWM270115C00278000',
+          symbol: 'NVDA270115C00144000',
           asset_class: 'option',
           status: 'active',
           tradable: true,
@@ -366,19 +364,18 @@ test('Triple-lock bind protection & dry-run cycle prioritizes US listed option f
     reconcileOptionFills(botState, { items: [] });
     assert.equal(botState.usOptionFills, 0);
 
-    const iwm15 = makeTrendingBars(265, 0.0014, 36, mondayNyseMs - 36 * 900_000, 900_000);
-    const iwm1h = makeTrendingBars(260, 0.0022, 36, mondayNyseMs - 36 * 3_600_000, 3_600_000);
-    const btc15 = makeTrendingBars(50000, 0.0010, 36, mondayNyseMs - 36 * 900_000, 900_000);
-    const btc1h = makeTrendingBars(49200, 0.0018, 36, mondayNyseMs - 36 * 3_600_000, 3_600_000);
+    const nvda5m = makeTrendingBars(139, 0.0014, 36, tuesdayNyseMs - 36 * 300_000, 300_000);
+    const nvda15m = makeTrendingBars(136, 0.0020, 36, tuesdayNyseMs - 36 * 900_000, 900_000);
+    assert.ok(computeIntradaySessionVwap(nvda5m.bars) < nvda5m.spot);
 
-    // Compute BSM-consistent near-the-money Call price at strike 278 (spot ~ 277.9, 18 DTE, IV=17.5%)
-    const fairIwmCall = blackScholesGreeks({
-      spot: iwm15.spot,
-      strike: 278,
-      dteYears: 18 / 365,
-      iv: 0.175,
+    // Near-ITM strike 144 (spot ~ 145.7 -> delta ~ 0.62 inside 0.55..0.74, 17 DTE, IV=34%)
+    const fairNvdaCall = blackScholesGreeks({
+      spot: nvda5m.spot,
+      strike: 144,
+      dteYears: 17 / 365,
+      iv: 0.34,
       rate: 0.042,
-      dividendYield: dividendYieldForUnderlying('IWM'),
+      dividendYield: dividendYieldForUnderlying('NVDA'),
       optionType: 'call',
     }).price;
 
@@ -387,16 +384,17 @@ test('Triple-lock bind protection & dry-run cycle prioritizes US listed option f
       registry,
       yahooChain: null,
       botState,
-      nowMs: mondayNyseMs,
+      nowMs: tuesdayNyseMs,
       config: {
         dryRun: true,
         runOnce: true,
+        enableDeribit: false,
         apiKey: '',
         commit8: 'a1b2c3d4',
         stateFilePath: statePath,
         cooldownMs: 60_000,
         deribitApiUrl: 'https://www.deribit.com/api/v2/public',
-        usUnderlyings: ['IWM'],
+        usUnderlyings: ['NVDA'],
         deribitUnderlyings: ['BTC_USDC'],
         risk: { ...RISK_DEFAULTS },
       },
@@ -409,21 +407,20 @@ test('Triple-lock bind protection & dry-run cycle prioritizes US listed option f
         },
         deribitSummary: new Map(),
         candles: {
-          IWM: { c15: iwm15, c1h: iwm1h },
-          BTC_USDC: { c15: btc15, c1h: btc1h },
+          NVDA: { c15: nvda5m, c1h: nvda15m },
         },
         usChains: {
-          IWM: {
-            spot: iwm15.spot,
+          NVDA: {
+            spot: nvda5m.spot,
             quotes: [
               {
-                symbol: 'IWM270115C00278000',
+                symbol: 'NVDA270115C00144000',
                 optionType: 'call',
-                strike: 278,
-                bid: Number((fairIwmCall - 0.03).toFixed(2)),
-                ask: Number((fairIwmCall + 0.03).toFixed(2)),
-                mid: Number(fairIwmCall.toFixed(2)),
-                yahooIv: 0.175,
+                strike: 144,
+                bid: Number((fairNvdaCall - 0.03).toFixed(2)),
+                ask: Number((fairNvdaCall + 0.03).toFixed(2)),
+                mid: Number(fairNvdaCall.toFixed(2)),
+                yahooIv: 0.34,
               },
             ],
           },
@@ -435,15 +432,17 @@ test('Triple-lock bind protection & dry-run cycle prioritizes US listed option f
     assert.equal(client.metrics.orderPostCalls, 0);
     assert.equal(diagnostics.liveOrdersSent, 0);
     assert.equal(diagnostics.plannedOrders.length, 1);
-    assert.equal(diagnostics.plannedOrders[0].order.symbol, 'IWM270115C00278000');
+    assert.equal(diagnostics.plannedOrders[0].order.symbol, 'NVDA270115C00144000');
+    assert.equal(diagnostics.plannedOrders[0].order.type, 'limit');
+    assert.ok(Number(diagnostics.plannedOrders[0].order.limit_price) >= fairNvdaCall);
+    assert.ok(diagnostics.plannedOrders[0].delta >= 0.55 && diagnostics.plannedOrders[0].delta <= 0.74);
     assert.match(diagnostics.plannedOrders[0].order.client_order_id, /^mf1\.a1b2c3d4\.\d+$/);
-    assert.ok(diagnostics.summary.portfolioGreeks.dailyThetaBleedUsd >= 0);
 
     const pg = computePortfolioGreeksSummary([
-      { qty: 2, multiplier: 100, spot: 278, greeks: { delta: 0.51, vega: 0.28, thetaPerDay: -0.14 } },
+      { qty: 1, multiplier: 100, spot: 145, greeks: { delta: 0.62, vega: 0.18, thetaPerDay: -0.15 } },
     ]);
-    assert.ok(pg.netDollarDelta > 25_000);
-    assert.equal(pg.dailyThetaBleedUsd, 28);
+    assert.ok(pg.netDollarDelta > 8_000);
+    assert.equal(pg.dailyThetaBleedUsd, 15);
 
     saveBotState(statePath, botState);
     const reloaded = loadBotState(statePath);

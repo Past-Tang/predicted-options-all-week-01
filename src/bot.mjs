@@ -21,6 +21,7 @@ import {
   dteDays,
   getNewYorkClockParts,
   hoursToExpiry,
+  isNyseEodFlattenWindow,
   isOccOptionSymbol,
   isPrimaryUsGridUnderlying,
   isValidOptionSymbol,
@@ -28,11 +29,13 @@ import {
   isNyseRegularExitWindow,
   parseOptionContract,
   resolveNyseSplitKey,
+  resolveUsCorrelationBucket,
   snapQtyToIncrement,
 } from './instruments.mjs';
 import {
   MAX_ENTRY_SPREAD_RATIO,
   YahooOptionChainClient,
+  buildCollaredLimitPrice,
   evaluateSpreadGate,
   fetchDeribitBookSummary,
   fetchDeribitCandles,
@@ -50,7 +53,7 @@ import { analyzeUnderlyingRegime, rankOptionCandidates } from './signals.mjs';
 
 const COMMIT8_RE = /^[0-9a-f]{8}$/i;
 const RACE_ORDER_TAG_RE = /^mf1\.[0-9a-f]{8}\.\d+$/;
-const DEFAULT_US_UNDERLYINGS = ['SPY', 'QQQ', 'NVDA', 'AAPL', 'IWM'];
+const DEFAULT_US_UNDERLYINGS = ['SPY', 'QQQ', 'NVDA', 'AAPL', 'MSFT', 'META'];
 const DEFAULT_DERIBIT_UNDERLYINGS = ['BTC_USDC', 'ETH_USDC'];
 
 /**
@@ -77,6 +80,9 @@ export function assertTripleLockOptionOrder(orderRequest) {
   if (orderRequest.side !== 'buy' && orderRequest.side !== 'sell') {
     throw new Error(`Triple-Lock violation: invalid side="${orderRequest.side}"`);
   }
+  if (orderRequest.type !== 'limit' || !(Number(orderRequest.limit_price) > 0)) {
+    throw new Error(`Triple-Lock violation: v3 requires collared limit orders with positive limit_price`);
+  }
   return true;
 }
 
@@ -84,7 +90,7 @@ export function assertTripleLockOptionOrder(orderRequest) {
 export function loadBotState(stateFilePath) {
   const initialSeq = Math.floor(Date.now() / 1000);
   const base = {
-    version: 1,
+    version: 3,
     seq: initialSeq,
     totalOptionFills: 0,
     usOptionFills: 0,
@@ -94,6 +100,8 @@ export function loadBotState(stateFilePath) {
     positionsMeta: {},
     nyseDayState: null,
     lastTradeAtByUnderlying: {},
+    lastExitAtByUnderlying: {},
+    rejectBackoffBySymbol: {},
     updatedAt: new Date().toISOString(),
   };
   if (!stateFilePath || !existsSync(stateFilePath)) {
@@ -110,6 +118,14 @@ export function loadBotState(stateFilePath) {
       lastTradeAtByUnderlying:
         raw.lastTradeAtByUnderlying && typeof raw.lastTradeAtByUnderlying === 'object'
           ? raw.lastTradeAtByUnderlying
+          : {},
+      lastExitAtByUnderlying:
+        raw.lastExitAtByUnderlying && typeof raw.lastExitAtByUnderlying === 'object'
+          ? raw.lastExitAtByUnderlying
+          : {},
+      rejectBackoffBySymbol:
+        raw.rejectBackoffBySymbol && typeof raw.rejectBackoffBySymbol === 'object'
+          ? raw.rejectBackoffBySymbol
           : {},
     };
   } catch {
@@ -222,7 +238,30 @@ export function createPredictedClient({ baseUrl, apiKey, dryRun = false }) {
     return JSON.parse(text);
   }
 
-  return { apiGet, submitOptionOrder, metrics };
+  async function cancelOptionOrder(order) {
+    const cid = String(order?.client_order_id ?? '');
+    const sym = String(order?.symbol ?? '').toUpperCase();
+    // Triple-Lock: NEVER cancel or touch the resting mf1: BTC-USD bind order!
+    if (cid.startsWith('mf1:') || sym === 'BTC-USD' || sym === 'ETH-USD' || !isValidOptionSymbol(sym)) {
+      throw new Error(`Triple-Lock violation: refusing to cancel protected order cid="${cid}" sym="${sym}"`);
+    }
+    if (dryRun || !apiKey || !order?.id) return { dryRun: true };
+    const res = await fetch(`${cleanBase}/v1/orders/${encodeURIComponent(order.id)}`, {
+      method: 'DELETE',
+      signal: AbortSignal.timeout(15_000),
+      headers: {
+        accept: 'application/json',
+        authorization: `Bearer ${apiKey}`,
+      },
+    });
+    if (!res.ok && res.status !== 409 && res.status !== 404) {
+      const text = await res.text();
+      throw new Error(`HTTP ${res.status} DELETE /v1/orders/${order.id}: ${text.slice(0, 200)}`);
+    }
+    return { cancelled: true, id: order.id };
+  }
+
+  return { apiGet, submitOptionOrder, cancelOptionOrder, metrics };
 }
 
 /**
@@ -246,13 +285,14 @@ export async function runStrategyCycle({
     skippedReasons: [],
   };
 
-  // 1. Fetch live account, positions, fills, and venue clock (or dry-run fallback when CT_API_KEY is absent)
-  const [accountDoc, positionsDoc, fillsDoc, clockDoc] = marketOverrides?.predicted
+  // 1. Fetch live account, positions, fills, open orders, and venue clock
+  const [accountDoc, positionsDoc, fillsDoc, clockDoc, openOrdersDoc] = marketOverrides?.predicted
     ? [
         marketOverrides.predicted.account,
         marketOverrides.predicted.positions,
         marketOverrides.predicted.fills,
         marketOverrides.predicted.clock,
+        marketOverrides.predicted.orders ?? { items: [] },
       ]
     : config.apiKey
       ? await Promise.all([
@@ -260,12 +300,14 @@ export async function runStrategyCycle({
           client.apiGet('/v1/positions'),
           client.apiGet('/v1/fills?limit=200').catch(() => ({ items: [] })),
           client.apiGet('/v1/clock').catch(() => null),
+          client.apiGet('/v1/orders').catch(() => ({ items: [] })),
         ])
       : [
           { equity: '100000', cash: '100000' },
           { items: [] },
           { items: [] },
           null,
+          { items: [] },
         ];
 
   const equity = Number(accountDoc?.equity ?? 100_000);
@@ -275,12 +317,24 @@ export async function runStrategyCycle({
 
   reconcileOptionFills(botState, fillsDoc);
 
+  // Cancel any stale unfilled option limit orders from prior cycle (NEVER touching the mf1: BTC-USD bind order!)
+  for (const ord of openOrdersDoc?.items ?? []) {
+    const cid = String(ord?.client_order_id ?? '');
+    const sym = String(ord?.symbol ?? '').toUpperCase();
+    const st = String(ord?.status ?? '');
+    if (cid.startsWith('mf1:') || sym === 'BTC-USD' || ord?.asset_class !== 'option') continue;
+    if (st === 'accepted' || st === 'open' || st === 'partially_filled') {
+      await client.cancelOptionOrder(ord).catch(() => null);
+    }
+  }
+
   const nyClock = getNewYorkClockParts(nowMs);
   const nyseSplitKey = resolveNyseSplitKey(nowMs);
   const nyseEntryOpen = isNyseRegularEntryWindow(nowMs, clockDoc);
   const nyseExitOpen = isNyseRegularExitWindow(nowMs, clockDoc);
+  const nyseEodFlatten = isNyseEodFlattenWindow(nowMs, clockDoc);
 
-  // 2. Parse open option positions (ignoring any non-option rows defensively, though out_of_class_fills === 0)
+  // 2. Parse open option positions
   const rawPositions = Array.isArray(positionsDoc?.items) ? positionsDoc.items : [];
   const openPositions = [];
   for (const p of rawPositions) {
@@ -299,43 +353,47 @@ export async function runStrategyCycle({
     });
   }
 
-  // 3. Fetch live Deribit book summary + underlying candles (24/7)
+  // 3. Pure Intraday US OPRA default: fetch Deribit ONLY when ENABLE_DERIBIT=true or holding a legacy Deribit contract
+  const holdingDeribit = openPositions.some((p) => p.contract.venue === 'DERIBIT');
   const deribitSummary =
-    marketOverrides?.deribitSummary ??
-    (await fetchDeribitBookSummary(config.deribitApiUrl).catch((err) => {
-      diagnostics.skippedReasons.push(`deribit_summary_err:${err.message}`);
-      return new Map();
-    }));
+    config.enableDeribit || holdingDeribit
+      ? (marketOverrides?.deribitSummary ??
+          (await fetchDeribitBookSummary(config.deribitApiUrl).catch((err) => {
+            diagnostics.skippedReasons.push(`deribit_summary_err:${err.message}`);
+            return new Map();
+          })))
+      : new Map();
 
   const regimes = new Map();
   const usPriorityMode = nyseEntryOpen && botState.usOptionFills < config.risk.targetUsMinFills;
 
-  // Analyze Deribit BTC & ETH regimes
-  for (const u of config.deribitUnderlyings) {
-    const perp = u.startsWith('BTC') ? 'BTC_USDC-PERPETUAL' : 'ETH_USDC-PERPETUAL';
-    try {
-      const [c15, c1h] = marketOverrides?.candles?.[u]
-        ? [marketOverrides.candles[u].c15, marketOverrides.candles[u].c1h]
-        : await Promise.all([
-            fetchDeribitCandles(perp, { resolution: '15', lookbackHours: 24, deribitUrl: config.deribitApiUrl }),
-            fetchDeribitCandles(perp, { resolution: '60', lookbackHours: 72, deribitUrl: config.deribitApiUrl }),
-          ]);
-      regimes.set(
-        u.startsWith('BTC') ? 'BTC-USD' : 'ETH-USD',
-        analyzeUnderlyingRegime({
-          underlying: u.startsWith('BTC') ? 'BTC-USD' : 'ETH-USD',
-          venue: 'DERIBIT',
-          bars15m: c15.bars,
-          bars1h: c1h.bars,
-          usPriorityMode: false,
-        }),
-      );
-    } catch (err) {
-      diagnostics.skippedReasons.push(`deribit_candles_${u}:${err.message}`);
+  if (config.enableDeribit || holdingDeribit) {
+    for (const u of config.deribitUnderlyings) {
+      const perp = u.startsWith('BTC') ? 'BTC_USDC-PERPETUAL' : 'ETH_USDC-PERPETUAL';
+      try {
+        const [c15, c1h] = marketOverrides?.candles?.[u]
+          ? [marketOverrides.candles[u].c15, marketOverrides.candles[u].c1h]
+          : await Promise.all([
+              fetchDeribitCandles(perp, { resolution: '15', lookbackHours: 24, deribitUrl: config.deribitApiUrl }),
+              fetchDeribitCandles(perp, { resolution: '60', lookbackHours: 72, deribitUrl: config.deribitApiUrl }),
+            ]);
+        regimes.set(
+          u.startsWith('BTC') ? 'BTC-USD' : 'ETH-USD',
+          analyzeUnderlyingRegime({
+            underlying: u.startsWith('BTC') ? 'BTC-USD' : 'ETH-USD',
+            venue: 'DERIBIT',
+            bars15m: c15.bars,
+            bars1h: c1h.bars,
+            usPriorityMode: false,
+          }),
+        );
+      } catch (err) {
+        diagnostics.skippedReasons.push(`deribit_candles_${u}:${err.message}`);
+      }
     }
   }
 
-  // Analyze US underlying regimes ONLY when NYSE regular session is open (or if holding a US option position, or in dry-run diagnostic preview)
+  // Analyze US OPRA underlying regimes (VWAP + Kaufman ER >= 0.30 + multi-EMA)
   const holdingUs = openPositions.some((p) => p.contract.venue === 'ALPACA_OPRA');
   if (nyseEntryOpen || nyseExitOpen || holdingUs || config.dryRun) {
     for (const sym of config.usUnderlyings) {
@@ -343,8 +401,8 @@ export async function runStrategyCycle({
         const [c15, c1h] = marketOverrides?.candles?.[sym]
           ? [marketOverrides.candles[sym].c15, marketOverrides.candles[sym].c1h]
           : await Promise.all([
+              fetchYahooCandles(sym, { interval: '5m', range: '2d' }),
               fetchYahooCandles(sym, { interval: '15m', range: '5d' }),
-              fetchYahooCandles(sym, { interval: '60m', range: '1mo' }),
             ]);
         regimes.set(
           sym,
@@ -362,19 +420,17 @@ export async function runStrategyCycle({
     }
   }
 
-  // Helper to resolve live quote for US options
   const usChainsCache = new Map();
   async function getUsChainCached(underlying) {
     if (usChainsCache.has(underlying)) return usChainsCache.get(underlying);
     const data = marketOverrides?.usChains?.[underlying]
       ? marketOverrides.usChains[underlying]
-      : await yahooChain.fetchOptionChain(underlying, { minDte: 10, maxDte: 35, nowMs });
+      : await yahooChain.fetchOptionChain(underlying, { minDte: 10, maxDte: 28, nowMs });
     usChainsCache.set(underlying, data);
     return data;
   }
 
   // 4. Resolve live quotes on open positions FIRST to compute true mid-valued equity
-  // (predicted.gg marks open long options at the bid; adding back the mid-bid half-spread prevents false mark dumps!)
   const openQuotesBySymbol = new Map();
   let halfSpreadCushionUsd = 0;
   for (const pos of openPositions) {
@@ -394,24 +450,23 @@ export async function runStrategyCycle({
   }
   const trueMidEquity = equity + halfSpreadCushionUsd;
 
-  // 5. Evaluate Two-Stage NYSE-day split shield & 4-tier realizable profit-lock ratchet
+  // 5. Evaluate Intraday NYSE-day split profit-lock ratchet & -0.20% (-$200) hard daily stop
   const splitRisk = evaluateNyseDaySplitRisk({
     nyseSplitKey,
     currentEquity: equity,
     trueMidEquity,
-    nyseEntryOpen,
-    usOptionFills: botState.usOptionFills,
     dayState: botState.nyseDayState,
     cfg: config.risk,
   });
   botState.nyseDayState = splitRisk.dayState;
 
-  // 6. LIFECYCLE EXIT PASS: <48h expiry, net realizable +10% TP / +8%->+4.5% trail, >=15m true mid -14% / 1.2*ATR stop
+  // 6. LIFECYCLE EXIT PASS: 15:48-15:58 ET 100% EOD cash flatten, +9% TP / +6.5%->+3.5% trail, -12% mid / 1.15*ATR stop
   let currentDeployedUsd = 0;
   let currentDeribitDeployedUsd = 0;
   let activePositionCount = 0;
   let activeDeribitCount = 0;
   const heldUnderlyings = new Set();
+  const heldBuckets = new Set();
 
   const portfolioGreekItems = [];
   for (const pos of openPositions) {
@@ -425,6 +480,7 @@ export async function runStrategyCycle({
       quote,
       regime: regimes.get(pos.contract.underlying) ?? null,
       nyseExitOpen,
+      nyseEodFlatten,
       forceDayFlatten: splitRisk.flattenPositions,
       forceDayReason: splitRisk.reason,
       cfg: config.risk,
@@ -436,7 +492,6 @@ export async function runStrategyCycle({
     }
 
     if (exitEval.shouldExit) {
-      // Never sell more than held long position qty!
       const closeQty =
         snapQtyToIncrement(
           pos.qty,
@@ -445,34 +500,50 @@ export async function runStrategyCycle({
           pos.contract.qtyDecimals,
         ) ?? pos.qtyText;
 
+      const fallbackBid = quote?.bid ?? pos.markPrice ?? pos.avgEntryPrice ?? 0.05;
+      const fallbackAsk = quote?.ask ?? fallbackBid * 1.02;
+      const sellLimitPrice = buildCollaredLimitPrice({
+        side: 'sell',
+        bid: Math.max(0.01, fallbackBid),
+        ask: Math.max(fallbackBid, fallbackAsk),
+        priceIncrement: pos.contract.priceIncrement,
+        urgentEod: Boolean(exitEval.urgentEod),
+      });
+
       const verified = await registry.verifySymbolLive(pos.symbol, { forceRefresh: true, nowMs });
       if (verified && !verified.tradable && !config.dryRun) {
         diagnostics.skippedReasons.push(`exit_deferred_not_tradable:${pos.symbol}`);
-      } else {
+      } else if (sellLimitPrice) {
         botState.seq += 1;
         const orderReq = {
           client_order_id: `mf1.${config.commit8}.${botState.seq}`,
           symbol: pos.symbol,
           asset_class: 'option',
           side: 'sell',
-          type: 'market',
+          type: 'limit',
+          limit_price: sellLimitPrice,
           qty: closeQty,
           position_effect: 'close',
           time_in_force: 'day',
         };
-        const res = await client.submitOptionOrder(orderReq);
-        if (!config.dryRun) {
-          diagnostics.liveOrdersSent += 1;
-          botState.ordersSubmitted += 1;
-          delete botState.positionsMeta[pos.symbol];
+        try {
+          const res = await client.submitOptionOrder(orderReq);
+          if (!config.dryRun) {
+            diagnostics.liveOrdersSent += 1;
+            botState.ordersSubmitted += 1;
+            botState.lastExitAtByUnderlying[pos.contract.underlying] = nowMs;
+            delete botState.positionsMeta[pos.symbol];
+          }
+          diagnostics.plannedOrders.push({ action: 'EXIT', reason: exitEval.reason, order: orderReq });
+          actions.push({ type: 'exit', reason: exitEval.reason, order: orderReq, response: res });
+          continue;
+        } catch (err) {
+          botState.rejectBackoffBySymbol[pos.symbol] = nowMs + 10 * 60_000;
+          diagnostics.skippedReasons.push(`exit_err_${pos.symbol}:${err.message}`);
         }
-        diagnostics.plannedOrders.push({ action: 'EXIT', reason: exitEval.reason, order: orderReq });
-        actions.push({ type: 'exit', reason: exitEval.reason, order: orderReq, response: res });
-        continue;
       }
     }
 
-    // Position remains open -> count toward deployed option premium budget & portfolio Greeks
     const unitMid = quote?.mid ?? pos.markPrice ?? pos.avgEntryPrice ?? 0;
     const posUsd = Math.max(0, pos.marketValueUsd ?? pos.qty * unitMid * pos.contract.multiplier);
     currentDeployedUsd += posUsd;
@@ -482,6 +553,11 @@ export async function runStrategyCycle({
       currentDeribitDeployedUsd += posUsd;
     }
     heldUnderlyings.add(pos.contract.underlying);
+    heldBuckets.add(
+      pos.contract.venue === 'ALPACA_OPRA'
+        ? resolveUsCorrelationBucket(pos.contract.underlying)
+        : `CRYPTO:${pos.contract.underlying}`,
+    );
 
     const posSpot = quote?.underlyingPrice ?? regimes.get(pos.contract.underlying)?.spot ?? pos.contract.strike;
     if (quote?.greeks && Number.isFinite(quote.greeks.delta)) {
@@ -498,15 +574,20 @@ export async function runStrategyCycle({
     }
   }
 
-  // 7. ENTRY PASS: Respect Two-Stage NYSE Split Shield (allowing mandatory SPY/QQQ grid-lock override if mid > -0.35%)
-  const mandatoryUsOnlyOverride = splitRisk.haltNewEntries && splitRisk.allowMandatoryUsGridEntries;
-  if (splitRisk.haltNewEntries && !mandatoryUsOnlyOverride) {
-    diagnostics.skippedReasons.push(`nyse_split_paused:${splitRisk.reason}`);
+  // 7. ENTRY PASS: Skip new entries during EOD flatten window or once NYSE split profit-lock / -0.20% daily stop triggers
+  if (nyseEodFlatten) {
+    diagnostics.skippedReasons.push('nyse_eod_1548_flatten_window_no_entries');
+    return { diagnostics, actions, equity, trueMidEquity, nyseSplitKey, nyseEntryOpen };
+  }
+
+  if (splitRisk.haltNewEntries) {
+    diagnostics.skippedReasons.push(`nyse_split_halted:${splitRisk.reason}`);
     diagnostics.summary = {
       equity,
       trueMidEquity: Number(trueMidEquity.toFixed(2)),
       nyseSplitKey,
       nyseEntryOpen,
+      enableDeribit: config.enableDeribit,
       splitShield: splitRisk.reason,
       usOptionFills: botState.usOptionFills,
       totalOptionFills: botState.totalOptionFills,
@@ -517,20 +598,26 @@ export async function runStrategyCycle({
   }
 
   if (activePositionCount >= config.risk.maxConcurrentPositions) {
-    diagnostics.skippedReasons.push('max_concurrent_positions_full');
+    diagnostics.skippedReasons.push('max_concurrent_buckets_full');
     return { diagnostics, actions, equity, trueMidEquity, nyseSplitKey, nyseEntryOpen };
   }
 
-  const maxContractBudgetUsd = equity * config.risk.maxPerContractFrac;
+  const maxContractBudgetUsd = Math.min(1400, equity * config.risk.maxPerContractFrac);
   const allRankedCandidates = [];
 
-  // 7A. US LISTED OPTIONS DISCOVERY (STRICTLY ONLY DURING NYSE REGULAR HOURS `09:36-15:48 America/New_York`!)
+  // 7A. PURE INTRADAY US OPRA DISCOVERY (`09:45-15:45 America/New_York` ONLY!)
   if (nyseEntryOpen) {
     for (const sym of config.usUnderlyings) {
-      if (mandatoryUsOnlyOverride && !isPrimaryUsGridUnderlying(sym)) continue;
-      if (heldUnderlyings.has(sym)) continue;
-      const lastTs = Number(botState.lastTradeAtByUnderlying[sym] ?? 0);
-      if (nowMs - lastTs < config.cooldownMs) continue;
+      const bucket = resolveUsCorrelationBucket(sym);
+      if (heldUnderlyings.has(sym) || heldBuckets.has(bucket)) continue;
+
+      const lastEntryTs = Number(botState.lastTradeAtByUnderlying[sym] ?? 0);
+      const lastExitTs = Number(botState.lastExitAtByUnderlying[sym] ?? 0);
+      if (nowMs - lastEntryTs < config.cooldownMs) continue;
+      if (nowMs - lastExitTs < config.risk.postExitCooldownMs) {
+        diagnostics.skippedReasons.push(`post_exit_40m_cooldown:${sym}`);
+        continue;
+      }
 
       const regime = regimes.get(sym);
       if (!regime?.ready || regime.direction === 0) continue;
@@ -539,11 +626,12 @@ export async function runStrategyCycle({
         const chain = await getUsChainCached(sym);
         const rawCandidates = [];
         for (const q of chain.quotes) {
+          if (Number(botState.rejectBackoffBySymbol[q.symbol] ?? 0) > nowMs) continue;
           const parsed = parseOptionContract(q.symbol);
           if (!parsed) continue;
           rawCandidates.push({
             contract: parsed,
-            quote: { ...q, underlyingPrice: chain.spot ?? regime.spot },
+            quote: { ...q, underlyingPrice: regime.spot ?? chain.spot },
           });
         }
 
@@ -556,13 +644,12 @@ export async function runStrategyCycle({
           nowMs,
         }).slice(0, 4);
 
-        // O(1) verify against GET /v1/instruments/{symbol} on predicted.gg!
         for (const cand of topForSym) {
           const liveInst = await registry.verifySymbolLive(cand.contract.symbol, { nowMs });
           if (!liveInst || liveInst.status !== 'active' || liveInst.closeOnly) continue;
           if (!liveInst.tradable && !config.dryRun) continue;
           allRankedCandidates.push({ ...cand, contract: liveInst });
-          break; // Best verified contract for this US underlying
+          break;
         }
       } catch (err) {
         diagnostics.skippedReasons.push(`us_discovery_${sym}:${err.message}`);
@@ -570,33 +657,24 @@ export async function runStrategyCycle({
     }
   } else {
     diagnostics.skippedReasons.push(
-      `us_options_gated_outside_nyse_regular_hours(ny=${nyClock.weekday}_${nyClock.dateStr}_${String(nyClock.hour).padStart(2, '0')}:${String(nyClock.minute).padStart(2, '0')}_ET)`,
+      `us_opra_intraday_only_0945_1545_ET(ny=${nyClock.weekday}_${nyClock.dateStr}_${String(nyClock.hour).padStart(2, '0')}:${String(nyClock.minute).padStart(2, '0')}_ET)`,
     );
   }
 
-  // 7B. 24/7 DERIBIT CRYPTO OPTIONS DISCOVERY (`BTC_USDC-*` and `ETH_USDC-*`)
-  if (!mandatoryUsOnlyOverride) {
+  // 7B. DERIBIT CRYPTO OPTIONS (STRICTLY DISABLED BY DEFAULT IN v3: `ENABLE_DERIBIT=false`)
+  if (config.enableDeribit) {
     for (const u of config.deribitUnderlyings) {
       const normU = u.startsWith('BTC') ? 'BTC-USD' : 'ETH-USD';
       if (heldUnderlyings.has(normU)) continue;
       const lastTs = Number(botState.lastTradeAtByUnderlying[normU] ?? 0);
-      if (nowMs - lastTs < config.cooldownMs) continue;
+      const lastExitTs = Number(botState.lastExitAtByUnderlying[normU] ?? 0);
+      if (nowMs - lastTs < config.cooldownMs || nowMs - lastExitTs < config.risk.postExitCooldownMs) continue;
 
       const regime = regimes.get(normU);
       if (!regime?.ready || regime.direction === 0) continue;
 
       try {
-        let listed = await registry.listByUnderlying(u, { maxPages: 2, nowMs });
-        if (listed.length === 0 && !config.apiKey && config.dryRun) {
-          const prefix = u.startsWith('BTC') ? 'BTC_USDC-' : 'ETH_USDC-';
-          for (const sym of deribitSummary.keys()) {
-            if (sym.startsWith(prefix)) {
-              const parsed = parseOptionContract(sym);
-              if (parsed) listed.push({ ...parsed, status: 'active', tradable: true, closeOnly: false });
-            }
-          }
-        }
-
+        const listed = await registry.listByUnderlying(u, { maxPages: 2, nowMs });
         const preCandidates = [];
         for (const contract of listed) {
           if (contract.optionType !== regime.desiredOptionType) continue;
@@ -617,15 +695,14 @@ export async function runStrategyCycle({
           usPriorityMode: false,
           maxEntrySpreadRatio: MAX_ENTRY_SPREAD_RATIO,
           nowMs,
-        }).slice(0, 4);
+        }).slice(0, 3);
 
         const tickerVerified = [];
         for (const pre of preRanked) {
           const tk =
             marketOverrides?.tickers?.[pre.contract.symbol] ??
             (await fetchDeribitTicker(pre.contract.symbol, config.deribitApiUrl).catch(() => null));
-          if (!tk) continue;
-          tickerVerified.push({ contract: pre.contract, quote: tk });
+          if (tk) tickerVerified.push({ contract: pre.contract, quote: tk });
         }
 
         const finalDeribit = rankOptionCandidates({
@@ -650,23 +727,21 @@ export async function runStrategyCycle({
     }
   }
 
-  // Sort all venue candidates globally (SPY/QQQ priority boost puts them #1 on Monday Dec 28!)
   allRankedCandidates.sort((a, b) => b.totalScore - a.totalScore);
 
   const minScoreThreshold =
     usPriorityMode
-      ? 0.42
+      ? 0.44
       : botState.totalOptionFills < config.risk.targetWeeklyMinFills
         ? 0.50
         : 0.58;
 
-  // Submit at most 2 new well-diversified entries per cycle
+  // Submit at most 2 uncorrelated collared-limit entries per cycle
   let entriesThisCycle = 0;
   for (const cand of allRankedCandidates) {
     if (entriesThisCycle >= 2) break;
     if (cand.totalScore < minScoreThreshold) continue;
     if (cand.contract.venue === 'ALPACA_OPRA' && !nyseEntryOpen) continue;
-    if (mandatoryUsOnlyOverride && cand.contract.venue !== 'ALPACA_OPRA') continue;
 
     const sizing = sizeOptionEntry({
       candidate: cand,
@@ -676,7 +751,9 @@ export async function runStrategyCycle({
       openPositionCount: activePositionCount,
       openDeribitCount: activeDeribitCount,
       heldUnderlyings,
+      heldBuckets,
       nyseEntryOpen,
+      enableDeribit: config.enableDeribit,
       usOptionFills: botState.usOptionFills,
       cfg: config.risk,
     });
@@ -686,7 +763,6 @@ export async function runStrategyCycle({
       continue;
     }
 
-    // Enforce aggregate portfolio theta bleed ceiling (<= 0.12% of equity/day)
     const currGreeks = computePortfolioGreeksSummary(portfolioGreekItems);
     const addedThetaBleed =
       sizing.qtyNum * cand.contract.multiplier * Math.max(0, -(cand.greeks.thetaPerDay ?? 0));
@@ -695,63 +771,79 @@ export async function runStrategyCycle({
       continue;
     }
 
+    const buyLimitPrice = buildCollaredLimitPrice({
+      side: 'buy',
+      bid: cand.quote.bid,
+      ask: cand.quote.ask,
+      realtimeBsmMid: cand.realtimeBsmMid,
+      priceIncrement: cand.contract.priceIncrement,
+    });
+    if (!buyLimitPrice) continue;
+
     botState.seq += 1;
     const orderReq = {
       client_order_id: `mf1.${config.commit8}.${botState.seq}`,
       symbol: cand.contract.symbol,
       asset_class: 'option',
       side: 'buy',
-      type: 'market',
+      type: 'limit',
+      limit_price: buyLimitPrice,
       qty: sizing.qtyText,
       position_effect: 'open',
       time_in_force: 'day',
     };
 
-    const res = await client.submitOptionOrder(orderReq);
-    const candRegime = regimes.get(cand.contract.underlying);
-    if (!config.dryRun) {
-      diagnostics.liveOrdersSent += 1;
-      botState.ordersSubmitted += 1;
-      botState.lastTradeAtByUnderlying[cand.contract.underlying] = nowMs;
-      botState.positionsMeta[cand.contract.symbol] = {
-        entryAsk: cand.quote.ask,
-        entryBid: cand.quote.bid,
-        entryMid: cand.quote.mid,
-        entrySpot: cand.spot,
-        entryAtr: candRegime?.atr15 ?? 0.006,
-        openedAtMs: nowMs,
-        peakBidToAskMult: cand.quote.bid / cand.quote.ask,
-        venue: cand.contract.venue,
-      };
-    }
+    try {
+      const res = await client.submitOptionOrder(orderReq);
+      const candRegime = regimes.get(cand.contract.underlying);
+      if (!config.dryRun) {
+        diagnostics.liveOrdersSent += 1;
+        botState.ordersSubmitted += 1;
+        botState.lastTradeAtByUnderlying[cand.contract.underlying] = nowMs;
+        botState.positionsMeta[cand.contract.symbol] = {
+          entryAsk: cand.quote.ask,
+          entryBid: cand.quote.bid,
+          entryMid: cand.quote.mid,
+          entrySpot: cand.spot,
+          entryAtr: candRegime?.atr15 ?? 0.006,
+          openedAtMs: nowMs,
+          peakBidToAskMult: cand.quote.bid / cand.quote.ask,
+          venue: cand.contract.venue,
+        };
+      }
 
-    currentDeployedUsd += sizing.estimatedPremiumUsd;
-    activePositionCount += 1;
-    if (cand.contract.venue === 'DERIBIT') {
-      activeDeribitCount += 1;
-      currentDeribitDeployedUsd += sizing.estimatedPremiumUsd;
-    }
-    heldUnderlyings.add(cand.contract.underlying);
-    entriesThisCycle += 1;
-    portfolioGreekItems.push({
-      qty: sizing.qtyNum,
-      multiplier: cand.contract.multiplier,
-      spot: cand.spot,
-      greeks: cand.greeks,
-    });
+      currentDeployedUsd += sizing.estimatedPremiumUsd;
+      activePositionCount += 1;
+      if (cand.contract.venue === 'DERIBIT') {
+        activeDeribitCount += 1;
+        currentDeribitDeployedUsd += sizing.estimatedPremiumUsd;
+      }
+      heldUnderlyings.add(cand.contract.underlying);
+      if (sizing.bucketKey) heldBuckets.add(sizing.bucketKey);
+      entriesThisCycle += 1;
+      portfolioGreekItems.push({
+        qty: sizing.qtyNum,
+        multiplier: cand.contract.multiplier,
+        spot: cand.spot,
+        greeks: cand.greeks,
+      });
 
-    diagnostics.plannedOrders.push({
-      action: 'ENTER_LONG',
-      score: Number(cand.totalScore.toFixed(4)),
-      spreadPct: Number((cand.quote.spreadRatio * 100).toFixed(2)),
-      roundTripCostPct: Number(((cand.roundTripCostFrac ?? 0) * 100).toFixed(2)),
-      delta: Number(cand.greeks.delta.toFixed(3)),
-      ivPct: Number((cand.iv * 100).toFixed(1)),
-      ivToRv: Number(cand.ivToRv.toFixed(2)),
-      premiumUsd: Number(sizing.estimatedPremiumUsd.toFixed(2)),
-      order: orderReq,
-    });
-    actions.push({ type: 'entry', candidate: cand, sizing, order: orderReq, response: res });
+      diagnostics.plannedOrders.push({
+        action: 'ENTER_LONG',
+        bucket: sizing.bucketKey,
+        score: Number(cand.totalScore.toFixed(4)),
+        spreadPct: Number((cand.quote.spreadRatio * 100).toFixed(2)),
+        roundTripCostPct: Number(((cand.roundTripCostFrac ?? 0) * 100).toFixed(2)),
+        delta: Number(cand.greeks.delta.toFixed(3)),
+        ivPct: Number((cand.iv * 100).toFixed(1)),
+        premiumUsd: Number(sizing.estimatedPremiumUsd.toFixed(2)),
+        order: orderReq,
+      });
+      actions.push({ type: 'entry', candidate: cand, sizing, order: orderReq, response: res });
+    } catch (err) {
+      botState.rejectBackoffBySymbol[cand.contract.symbol] = nowMs + 10 * 60_000;
+      diagnostics.skippedReasons.push(`entry_err_${cand.contract.symbol}:${err.message}`);
+    }
   }
 
   const portfolioGreeks = computePortfolioGreeksSummary(portfolioGreekItems);
@@ -761,13 +853,15 @@ export async function runStrategyCycle({
     splitShield: splitRisk.reason,
     nyseSplitKey,
     nyseEntryOpen,
+    nyseEodFlatten,
+    enableDeribit: config.enableDeribit,
     usOptionFills: botState.usOptionFills,
     totalOptionFills: botState.totalOptionFills,
     deployedUsd: Number(currentDeployedUsd.toFixed(2)),
-    deribitDeployedUsd: Number(currentDeribitDeployedUsd.toFixed(2)),
     deployedPct: Number(((currentDeployedUsd / equity) * 100).toFixed(2)),
     cashBufferPct: Number((100 - (currentDeployedUsd / equity) * 100).toFixed(2)),
     openPositions: activePositionCount,
+    activeBuckets: [...heldBuckets],
     portfolioGreeks,
     candidatesEvaluated: allRankedCandidates.length,
     regimes: Object.fromEntries(
@@ -777,6 +871,7 @@ export async function runStrategyCycle({
           ? {
               dir: r.direction,
               conv: Number(r.conviction.toFixed(3)),
+              vwap: r.sessionVwap ? Number(r.sessionVwap.toFixed(2)) : null,
               rvPct: Number((r.rvComposite * 100).toFixed(1)),
               er: Number(r.blendedEr.toFixed(2)),
             }
@@ -785,7 +880,7 @@ export async function runStrategyCycle({
     ),
   };
 
-  return { diagnostics, actions, equity, nyseSplitKey, nyseEntryOpen };
+  return { diagnostics, actions, equity, trueMidEquity, nyseSplitKey, nyseEntryOpen };
 }
 
 export function parseCliConfig(argv = process.argv.slice(2), env = process.env) {
@@ -794,6 +889,7 @@ export function parseCliConfig(argv = process.argv.slice(2), env = process.env) 
   const baseUrl = env.PREDICTED_API_URL?.trim() || env.CT_API_URL?.trim() || 'https://api.predicted.gg';
   const apiKey = env.CT_API_KEY?.trim() || '';
   const commit8Raw = env.RACE_COMMIT8?.trim() || (dryRun ? '00000000' : '');
+  const enableDeribit = env.ENABLE_DERIBIT === 'true' || env.ENABLE_DERIBIT === '1';
 
   if (!dryRun && !apiKey) {
     throw new Error('Missing required environment variable CT_API_KEY for live execution');
@@ -803,8 +899,8 @@ export function parseCliConfig(argv = process.argv.slice(2), env = process.env) 
   }
 
   const stateFilePath = resolve(env.BOT_STATE_FILE?.trim() || '.bot-state.json');
-  const pollSec = Math.max(15, Number(env.POLL_INTERVAL_SEC ?? '180'));
-  const cooldownMs = Math.max(60_000, Number(env.UNDERLYING_COOLDOWN_SEC ?? '900') * 1000);
+  const pollSec = Math.max(15, Number(env.POLL_INTERVAL_SEC ?? '60'));
+  const cooldownMs = Math.max(60_000, Number(env.UNDERLYING_COOLDOWN_SEC ?? '600') * 1000);
   const deribitApiUrl = env.DERIBIT_API_URL?.trim() || 'https://www.deribit.com/api/v2/public';
 
   const usUnderlyings = (env.US_UNDERLYINGS ?? DEFAULT_US_UNDERLYINGS.join(','))
@@ -819,6 +915,7 @@ export function parseCliConfig(argv = process.argv.slice(2), env = process.env) 
   return {
     dryRun,
     runOnce,
+    enableDeribit,
     baseUrl,
     apiKey,
     commit8: commit8Raw.toLowerCase(),
@@ -844,7 +941,7 @@ async function main() {
   const yahooChain = new YahooOptionChainClient();
 
   console.log(
-    `[Vega Surface Quant v2] starting (dryRun=${config.dryRun}, once=${config.runOnce}, commit8=${config.commit8}, stateFile=${config.stateFilePath})`,
+    `[Vega Intraday OPRA v3] starting (dryRun=${config.dryRun}, once=${config.runOnce}, enableDeribit=${config.enableDeribit}, commit8=${config.commit8}, stateFile=${config.stateFilePath})`,
   );
 
   while (true) {
