@@ -6,18 +6,18 @@ const DERIBIT_REGEX = /^(BTC|ETH)_USDC-(\d{1,2})([A-Z]{3})(\d{2})-(\d+(?:\.\d+)?
 const INDEX_ETF_SET = new Set(['SPY', 'QQQ', 'IWM', 'DIA']);
 const PRIMARY_US_GRID_ETFS = new Set(['SPY', 'QQQ']);
 const US_BUCKET_MAP = Object.freeze({
-  SPY: 'INDEX',
-  QQQ: 'INDEX',
-  IWM: 'INDEX',
-  DIA: 'INDEX',
+  SPY: 'INDEX_SP500',
+  DIA: 'INDEX_SP500',
+  QQQ: 'INDEX_TECH_SMCAP',
+  IWM: 'INDEX_TECH_SMCAP',
   NVDA: 'SEMI',
   AMD: 'SEMI',
   AVGO: 'SEMI',
-  AAPL: 'MEGA',
-  MSFT: 'MEGA',
-  META: 'MEGA',
-  AMZN: 'MEGA',
-  GOOGL: 'MEGA',
+  MSFT: 'MEGA_CLOUD',
+  AMZN: 'MEGA_CLOUD',
+  GOOGL: 'MEGA_CLOUD',
+  AAPL: 'MEGA_CONSUMER',
+  META: 'MEGA_CONSUMER',
 });
 
 export function isIndexEtfUnderlying(symbol) {
@@ -158,7 +158,7 @@ export function buildStandardFridayOccCandidates(underlying, spot, optionType = 
   if (!(spot > 0)) return [];
   const fridays = [];
   const baseDayMs = Math.floor(nowMs / 86_400_000) * 86_400_000;
-  for (let d = 14; d <= 35; d++) {
+  for (let d = 5; d <= 30; d++) {
     const dt = new Date(baseDayMs + d * 86_400_000);
     if (dt.getUTCDay() === 5) {
       const dateStr = dt.toISOString().slice(0, 10);

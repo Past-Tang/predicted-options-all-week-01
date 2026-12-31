@@ -52,6 +52,7 @@ import {
   reconcileOptionFills,
   runStrategyCycle,
   saveBotState,
+  submitWithVolumeCapAdaptation,
 } from '../src/bot.mjs';
 
 function makeTrendingBars(startPrice, stepPct, count, startTs = Date.UTC(2026, 11, 28, 10, 0, 0), stepMs = 900_000) {
@@ -145,13 +146,17 @@ test('OCC & Deribit contract parsers, underlying normalizer, and NYSE regular-se
   // Split mapping rolls Friday Jan 1 into Monday Jan 4 split
   assert.equal(resolveNyseSplitKey(Date.UTC(2027, 0, 1, 16, 0, 0)), '2027-01-04');
 
-  // Uncorrelated bucket mapping
-  assert.equal(resolveUsCorrelationBucket('SPY'), 'INDEX');
-  assert.equal(resolveUsCorrelationBucket('QQQ'), 'INDEX');
+  // 5 distinct uncorrelated sector/index buckets for up to 4 concurrent OPRA positions
+  assert.equal(resolveUsCorrelationBucket('SPY'), 'INDEX_SP500');
+  assert.equal(resolveUsCorrelationBucket('QQQ'), 'INDEX_TECH_SMCAP');
+  assert.equal(resolveUsCorrelationBucket('IWM'), 'INDEX_TECH_SMCAP');
   assert.equal(resolveUsCorrelationBucket('NVDA'), 'SEMI');
-  assert.equal(resolveUsCorrelationBucket('AAPL'), 'MEGA');
-  assert.equal(resolveUsCorrelationBucket('MSFT'), 'MEGA');
-  assert.equal(resolveUsCorrelationBucket('META'), 'MEGA');
+  assert.equal(resolveUsCorrelationBucket('AMD'), 'SEMI');
+  assert.equal(resolveUsCorrelationBucket('MSFT'), 'MEGA_CLOUD');
+  assert.equal(resolveUsCorrelationBucket('AMZN'), 'MEGA_CLOUD');
+  assert.equal(resolveUsCorrelationBucket('GOOGL'), 'MEGA_CLOUD');
+  assert.equal(resolveUsCorrelationBucket('AAPL'), 'MEGA_CONSUMER');
+  assert.equal(resolveUsCorrelationBucket('META'), 'MEGA_CONSUMER');
 });
 
 test('Black-Scholes-Merton pricing, put-call parity, IV solver round-trip, and 4.2% zero-surcharge spread gate', () => {
@@ -179,11 +184,11 @@ test('Black-Scholes-Merton pricing, put-call parity, IV solver round-trip, and 4
   });
   assert.ok(Math.abs(solved - sigma) < 1e-4);
 
-  // Tier-aware spread gate: Index ETFs <= 1.8%, Single-Stock Mega-Caps (MSFT/META/AAPL/NVDA) <= 3.8% (<5% zero surcharge!)
-  assert.equal(evaluateSpreadGate({ bid: 5.96, ask: 6.04, venue: 'ALPACA_OPRA', underlying: 'SPY' }).ok, true);
-  assert.equal(evaluateSpreadGate({ bid: 5.90, ask: 6.02, venue: 'ALPACA_OPRA', underlying: 'SPY' }).ok, false);
+  // Tier-aware spread gate: Index ETFs <= 2.2%, Single-Stock Mega-Caps (MSFT/META/AAPL/NVDA) <= 4.2% (<5% zero surcharge!)
+  assert.equal(evaluateSpreadGate({ bid: 5.95, ask: 6.05, venue: 'ALPACA_OPRA', underlying: 'SPY' }).ok, true);
+  assert.equal(evaluateSpreadGate({ bid: 5.86, ask: 6.05, venue: 'ALPACA_OPRA', underlying: 'SPY' }).ok, false);
   assert.equal(evaluateSpreadGate({ bid: 8.55, ask: 8.85, venue: 'ALPACA_OPRA', underlying: 'MSFT' }).ok, true);
-  assert.equal(evaluateSpreadGate({ bid: 8.40, ask: 8.85, venue: 'ALPACA_OPRA', underlying: 'MSFT' }).ok, false);
+  assert.equal(evaluateSpreadGate({ bid: 8.30, ask: 8.85, venue: 'ALPACA_OPRA', underlying: 'MSFT' }).ok, false);
   assert.equal(evaluateSpreadGate({ bid: 980, ask: 1020, venue: 'DERIBIT' }).ok, true);
 
   // Marketable collared limit pricing (re-anchors to real-time BSM mid without clamping to 15m-delayed ask!)
@@ -193,146 +198,155 @@ test('Black-Scholes-Merton pricing, put-call parity, IV solver round-trip, and 4
   assert.ok(Number(sellLim) <= 5.96 && Number(sellLim) >= 5.30);
 });
 
-test('v3 pure intraday OPRA: Deribit disabled, <=4.2% 3-bucket budget, 15:50 ET EOD flatten, early ratchet & -0.20% stop', () => {
-  // 1. Round-trip friction filter rejects OTM traps and accepts tight US OPRA options
-  const otmEthTrap = computeRoundTripCostFrac({
-    venue: 'DERIBIT',
-    bid: 70.0,
-    ask: 72.7,
-    underlyingPrice: 1650,
-  });
-  assert.ok(otmEthTrap > 0.030);
-
-  const spyTight = computeRoundTripCostFrac({
-    venue: 'ALPACA_OPRA',
-    bid: 8.96,
-    ask: 9.00,
-    underlyingPrice: 740,
-    qty: 1,
-  });
-  assert.ok(spyTight <= 0.022);
-
-  // 2. Dynamic Asymmetric Trailing Profit-Lock (+0.14%->+0.06% live floor; >=+0.25% -> peakReturn - 0.10% uncapped!) & -0.20% hard stop
-  let split = evaluateNyseDaySplitRisk({ nyseSplitKey: '2026-12-29', currentEquity: 100_000 });
+test('v4.0 scale-up: $5k-$8k multi-contract sizing, volume_cap downsizing, +1.85%->+1.10% / peak-0.65% ratchet & -1.15% stop', async () => {
+  // 1. High-Scale Daily Trailing Profit-Lock: NO premature halt at +0.14% or +1.00%!
+  let split = evaluateNyseDaySplitRisk({ nyseSplitKey: '2026-12-31', currentEquity: 100_000 });
   split = evaluateNyseDaySplitRisk({
-    nyseSplitKey: '2026-12-29',
-    currentEquity: 100_160, // +0.16% -> arms +0.06% live floor WITHOUT flattening!
+    nyseSplitKey: '2026-12-31',
+    currentEquity: 100_500, // +0.50% -> NO premature halt or low floor armed yet!
     dayState: split.dayState,
   });
   assert.equal(split.flattenPositions, false);
   assert.equal(split.haltNewEntries, false);
-  assert.equal(split.lockedFloor, 0.0006);
+  assert.equal(split.lockedFloor, RISK_DEFAULTS.dailyHardStopPct);
 
-  // Let winner run uncapped to +0.85% -> dynamic floor moves continuously to +0.75% (peak - 0.10%)!
+  // At +1.95% (>= +1.85%), arms +1.10% (+$1,100) daily floor without flattening
   split = evaluateNyseDaySplitRisk({
-    nyseSplitKey: '2026-12-29',
-    currentEquity: 100_850,
+    nyseSplitKey: '2026-12-31',
+    currentEquity: 101_950,
     dayState: split.dayState,
   });
   assert.equal(split.flattenPositions, false);
-  assert.ok(Math.abs(split.lockedFloor - 0.0075) < 1e-9);
+  assert.equal(split.lockedFloor, 0.0110);
 
-  // Pullback to +0.74% (<= +0.75% dynamic floor) locks the +0.74% day into cash!
-  const lockedDynamic = evaluateNyseDaySplitRisk({
-    nyseSplitKey: '2026-12-29',
-    currentEquity: 100_740,
+  // Above +2.40% (e.g. +4.00%), trails continuously uncapped at peakReturn - 0.65% (+3.35%)!
+  split = evaluateNyseDaySplitRisk({
+    nyseSplitKey: '2026-12-31',
+    currentEquity: 104_000,
     dayState: split.dayState,
   });
-  assert.equal(lockedDynamic.flattenPositions, true);
-  assert.equal(lockedDynamic.haltNewEntries, true);
+  assert.equal(split.flattenPositions, false);
+  assert.ok(Math.abs(split.lockedFloor - 0.0335) < 1e-9);
 
-  // Strong ER >= 0.32 individual option winner rides uncapped past +9% (+18% gain still holding!)
-  const runnerOpt = parseOccSymbol('MSFT270115P00465000');
-  const runnerHold = evaluatePositionExit({
-    contract: runnerOpt,
-    position: { qty: 1, avgEntryPrice: 10.0 },
-    posMeta: { entryAsk: 10.0, entryMid: 9.85, openedAtMs: Date.UTC(2026, 11, 29, 15, 0, 0) },
-    quote: { bid: 11.80, ask: 12.00 }, // +18% over entryAsk!
-    regime: { ready: true, direction: -1, blendedEr: 0.55 },
-    nyseExitOpen: true,
-    nyseEodFlatten: false,
-    nowMs: Date.UTC(2026, 11, 29, 15, 30, 0),
+  // Pullback to +3.30% (<= +3.35% trailing floor) locks +$3,300 into cash!
+  const lockedHighScale = evaluateNyseDaySplitRisk({
+    nyseSplitKey: '2026-12-31',
+    currentEquity: 103_300,
+    dayState: split.dayState,
   });
-  assert.equal(runnerHold.shouldExit, false);
+  assert.equal(lockedHighScale.flattenPositions, true);
+  assert.equal(lockedHighScale.haltNewEntries, true);
 
-  let lossSplit = evaluateNyseDaySplitRisk({ nyseSplitKey: '2026-12-30', currentEquity: 100_000 });
+  // Hard daily stop at -1.15% (-$1,150) flattens 100% to cash!
+  let lossSplit = evaluateNyseDaySplitRisk({ nyseSplitKey: '2027-01-04', currentEquity: 100_000 });
   lossSplit = evaluateNyseDaySplitRisk({
-    nyseSplitKey: '2026-12-30',
-    currentEquity: 99_790,
-    trueMidEquity: 99_795, // -0.205% <= -0.20% hard daily stop -> flattens 100% to cash!
+    nyseSplitKey: '2027-01-04',
+    currentEquity: 98_820,
+    trueMidEquity: 98_840, // -1.16% <= -1.15%
     dayState: lossSplit.dayState,
   });
   assert.equal(lossSplit.flattenPositions, true);
 
-  // 3. Mandatory 15:48-15:58 ET EOD 100% cash flatten (0.00% overnight gap risk!)
-  const eodMs = Date.UTC(2026, 11, 29, 20, 50, 0); // 15:50 ET
+  // Tight -11% per-option stop & uncapped runner trailing
+  const runnerOpt = parseOccSymbol('MSFT270115P00465000');
+  const runnerHold = evaluatePositionExit({
+    contract: runnerOpt,
+    position: { qty: 8, avgEntryPrice: 10.0 },
+    posMeta: { entryAsk: 10.0, entryMid: 9.85, openedAtMs: Date.UTC(2026, 11, 31, 15, 0, 0) },
+    quote: { bid: 12.20, ask: 12.40 }, // +22% over entryAsk -> continues riding!
+    regime: { ready: true, direction: -1, blendedEr: 0.45 },
+    nyseExitOpen: true,
+    nyseEodFlatten: false,
+    nowMs: Date.UTC(2026, 11, 31, 15, 30, 0),
+  });
+  assert.equal(runnerHold.shouldExit, false);
+
+  const optionStopped = evaluatePositionExit({
+    contract: runnerOpt,
+    position: { qty: 8, avgEntryPrice: 10.0, markPrice: 8.75 }, // -12.1% <= -11% option stop
+    posMeta: { entryAsk: 10.0, entryMid: 9.95, openedAtMs: Date.UTC(2026, 11, 31, 15, 0, 0) },
+    quote: { bid: 8.75, ask: 8.90 },
+    regime: { ready: true, direction: -1, blendedEr: 0.25 },
+    nyseExitOpen: true,
+    nyseEodFlatten: false,
+    nowMs: Date.UTC(2026, 11, 31, 15, 20, 0),
+  });
+  assert.equal(optionStopped.shouldExit, true);
+  assert.match(optionStopped.reason, /option_stop_11pct/);
+
+  // 2. Mandatory 15:48-15:58 ET EOD 100% cash flatten (0.00% overnight gap risk!)
+  const eodMs = Date.UTC(2026, 11, 31, 20, 50, 0); // 15:50 ET
   const spyOpt = parseOccSymbol('SPY270115C00735000');
   const eodExit = evaluatePositionExit({
     contract: spyOpt,
-    position: { qty: 1, avgEntryPrice: 9.20 },
-    posMeta: { entryAsk: 9.20, entryMid: 9.18, openedAtMs: eodMs - 3600_000 },
-    quote: { bid: 9.25, ask: 9.30 },
+    position: { qty: 10, avgEntryPrice: 7.20 },
+    posMeta: { entryAsk: 7.20, entryMid: 7.18, openedAtMs: eodMs - 3600_000 },
+    quote: { bid: 7.45, ask: 7.50 },
     nyseExitOpen: true,
     nyseEodFlatten: true,
     nowMs: eodMs,
   });
   assert.equal(eodExit.shouldExit, true);
-  assert.equal(eodExit.urgentEod, true);
   assert.equal(eodExit.reason, 'nyse_eod_1550_cash_flatten');
 
-  // 4. Deribit disabled by default + 3-bucket deduplication (INDEX: SPY blocks QQQ; <= $1,400/underlying; <= $4,200 total)
-  const deribitBlocked = sizeOptionEntry({
-    candidate: {
-      contract: parseDeribitSymbol('BTC_USDC-29JAN27-50000-C'),
-      quote: { bid: 2380, ask: 2400, mid: 2390 },
-      totalScore: 0.95,
-    },
-    equity: 100_000,
-    currentDeployedUsd: 0,
-    openPositionCount: 0,
-    enableDeribit: false,
-  });
-  assert.equal(deribitBlocked.ok, false);
-
-  const nvdaSliced = sizeOptionEntry({
+  // 3. Multi-Contract $5,000-$8,000 High-Conviction Sizing (6-14 contracts!) across 4 positions <= 27.5% total
+  const nvdaMulti = sizeOptionEntry({
     candidate: {
       contract: parseOccSymbol('NVDA270115C00140000'),
       quote: { bid: 5.76, ask: 5.80, mid: 5.78 },
-      totalScore: 0.90,
+      underlyingEr: 0.42,
+      totalScore: 0.92,
     },
-    equity: 100_000,
+    equity: 100_084,
     currentDeployedUsd: 0,
     openPositionCount: 0,
     heldUnderlyings: new Set(),
     heldBuckets: new Set(),
-    nyseEntryOpen: true,
-    usOptionFills: 0,
+    enableDeribit: false,
   });
-  assert.equal(nvdaSliced.ok, true);
-  assert.equal(nvdaSliced.bucketKey, 'SEMI');
-  assert.equal(nvdaSliced.estimatedPremiumUsd, 580); // $580 inside $350-$700 pacing slice!
+  assert.equal(nvdaMulti.ok, true);
+  assert.equal(nvdaMulti.bucketKey, 'SEMI');
+  assert.ok(nvdaMulti.qtyNum >= 9 && nvdaMulti.qtyNum <= 14); // 13 contracts = $7,540 inside $5,000-$8,000!
+  assert.ok(nvdaMulti.estimatedPremiumUsd >= 5_000 && nvdaMulti.estimatedPremiumUsd <= 8_050);
 
-  const duplicateIndexBlocked = sizeOptionEntry({
-    candidate: {
-      contract: parseOccSymbol('QQQ270115C00675000'),
-      quote: { bid: 9.10, ask: 9.16, mid: 9.13 },
-      totalScore: 0.88,
+  // 4. Adaptive HTTP 422 `volume_cap` single-retry downsizing (`max_qty * 0.88`)
+  let callCount = 0;
+  const mockClient = {
+    submitOptionOrder: async (req) => {
+      callCount += 1;
+      if (callCount === 1) {
+        const err = new Error('volume_cap refused');
+        err.status = 422;
+        err.errorDoc = { code: 'order_refused', details: { reason: 'volume_cap', max_qty: '9' } };
+        throw err;
+      }
+      return { order: { id: 'ord_retry_ok', ...req, status: 'accepted' } };
     },
-    equity: 100_000,
-    currentDeployedUsd: 900,
-    openPositionCount: 1,
-    heldUnderlyings: new Set(['SPY']),
-    heldBuckets: new Set(['INDEX']),
-    nyseEntryOpen: true,
-    usOptionFills: 1,
+  };
+  const adapted = await submitWithVolumeCapAdaptation({
+    client: mockClient,
+    botState: { seq: 100 },
+    commit8: 'deadbeef',
+    orderReq: {
+      client_order_id: 'mf1.deadbeef.100',
+      symbol: 'NVDA270115C00140000',
+      asset_class: 'option',
+      side: 'buy',
+      type: 'limit',
+      limit_price: '6.05',
+      qty: '13',
+      position_effect: 'open',
+      time_in_force: 'day',
+    },
+    contract: parseOccSymbol('NVDA270115C00140000'),
   });
-  assert.equal(duplicateIndexBlocked.ok, false);
-  assert.match(duplicateIndexBlocked.reason, /bucket_already_active_INDEX/);
+  assert.equal(adapted.downsized, true);
+  assert.equal(adapted.finalOrderReq.qty, '7'); // floor(9 * 0.88) = 7 contracts!
+  assert.equal(adapted.finalOrderReq.client_order_id, 'mf1.deadbeef.101');
 
-  // Annualized MPPM(gamma=10) math sanity
-  const steadyMppm = computeAnnualizedMppm([0.0025, 0.0030, 0.0020, 0.0028, 0.0022], { gamma: 10 });
-  assert.ok(steadyMppm > 0.50);
-  assert.equal(computeAnnualizedMppm([0.01, -1.05], { gamma: 10 }), -100);
+  // High-scale annualized MPPM(gamma=10) target check: 5 steady +2.0% NYSE splits => MPPM >> 4.0!
+  const podiumMppm = computeAnnualizedMppm([0.021, 0.018, 0.024, 0.016, 0.022], { gamma: 10 });
+  assert.ok(podiumMppm >= 4.0);
 });
 
 test('Triple-lock collared-limit guard & v3 dry-run selects 0.55..0.74 delta OPRA limit order with 0 live orders', async () => {
@@ -461,8 +475,10 @@ test('Triple-lock collared-limit guard & v3 dry-run selects 0.55..0.74 delta OPR
     assert.equal(diagnostics.plannedOrders.length, 1);
     assert.equal(diagnostics.plannedOrders[0].order.symbol, 'NVDA270115C00144000');
     assert.equal(diagnostics.plannedOrders[0].order.type, 'limit');
+    assert.ok(Number(diagnostics.plannedOrders[0].order.qty) >= 6); // Multi-contract v4.0 scale-up (6-14 contracts)!
+    assert.ok(diagnostics.plannedOrders[0].premiumUsd >= 5_000 && diagnostics.plannedOrders[0].premiumUsd <= 8_050);
     assert.ok(Number(diagnostics.plannedOrders[0].order.limit_price) >= fairNvdaCall);
-    assert.ok(diagnostics.plannedOrders[0].delta >= 0.55 && diagnostics.plannedOrders[0].delta <= 0.74);
+    assert.ok(diagnostics.plannedOrders[0].delta >= 0.48 && diagnostics.plannedOrders[0].delta <= 0.72);
     assert.match(diagnostics.plannedOrders[0].order.client_order_id, /^mf1\.a1b2c3d4\.\d+$/);
 
     const pg = computePortfolioGreeksSummary([

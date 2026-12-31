@@ -18,12 +18,13 @@ import {
 export const DERIBIT_DELTA_MIN = 0.48;
 export const DERIBIT_DELTA_MAX = 0.68;
 export const US_DELTA_MIN = 0.48;
-export const US_DELTA_MAX = 0.74;
+export const US_DELTA_MAX = 0.72;
 export const DERIBIT_DTE_MIN_DAYS = 7;
 export const DERIBIT_DTE_MAX_DAYS = 40;
-export const US_DTE_MIN_DAYS = 6;
-export const US_DTE_MAX_DAYS = 34;
+export const US_DTE_MIN_DAYS = 5;
+export const US_DTE_MAX_DAYS = 30;
 export const US_MIN_ER = 0.24;
+export const US_HIGH_CONVICTION_ER = 0.34;
 export const DERIBIT_MIN_ER = 0.34;
 export const DERIBIT_MIN_CONVICTION = 0.55;
 
@@ -364,27 +365,28 @@ export function rankOptionCandidates({
     const maxAbsIv = contract.venue === 'ALPACA_OPRA' ? (isIndexEtf ? 0.42 : 0.78) : 0.90;
     if (ivToRv > maxIvToRv || solvedIv > maxAbsIv) continue;
 
-    // Component scores in [0, 1]: target deep/near-ITM 0.64 |delta| (0.55..0.74 band) & 10..28 DTE
+    // Component scores in [0, 1]: target 0.60 |delta| (0.48..0.72 band) & 5..30 DTE where $5k-$8k buys 6-14 contracts
     const vegaArbScore = Math.max(0, Math.min(1, 1.35 - 0.65 * Math.max(0, ivToRv - 0.75)));
     const frictionScore = Math.max(0, 1 - roundTripCostFrac / maxRoundTripCost);
-    const targetDelta = contract.venue === 'ALPACA_OPRA' ? 0.64 : 0.57;
+    const targetDelta = contract.venue === 'ALPACA_OPRA' ? 0.60 : 0.57;
     const deltaSweetSpotScore = Math.max(0, 1 - Math.abs(absDelta - targetDelta) / 0.14);
-    const targetDte = contract.venue === 'ALPACA_OPRA' ? 15 : 18;
-    const dteSweetSpotScore = Math.max(0, 1 - Math.abs(dte - targetDte) / 18);
-    const pacingSliceBonus =
-      contract.venue === 'ALPACA_OPRA' && usPriorityMode && minOrderCostUsd >= 320 && minOrderCostUsd <= 800
+    const targetDte = contract.venue === 'ALPACA_OPRA' ? 12 : 18;
+    const dteSweetSpotScore = Math.max(0, 1 - Math.abs(dte - targetDte) / 20);
+    // Prefer $350-$1,150 per-contract unit price so $5,000-$8,000 scales smoothly into 6-14 contracts!
+    const multiContractGranularityBonus =
+      contract.venue === 'ALPACA_OPRA' && realtimeOrderCostUsd >= 350 && realtimeOrderCostUsd <= 1150
         ? 0.08
         : 0.0;
 
     const priorityBoost =
       contract.venue === 'ALPACA_OPRA'
-        ? (usPriorityMode ? (isPrimaryUs ? 0.36 : 0.28) : (isPrimaryUs ? 0.12 : 0.05)) + pacingSliceBonus
+        ? (isPrimaryUs ? 0.14 : 0.06) + multiContractGranularityBonus
         : 0.0;
 
     const totalScore =
-      regime.conviction * 0.36 +
-      frictionScore * 0.28 +
-      vegaArbScore * 0.20 +
+      regime.conviction * 0.40 +
+      frictionScore * 0.26 +
+      vegaArbScore * 0.18 +
       deltaSweetSpotScore * 0.11 +
       dteSweetSpotScore * 0.05 +
       priorityBoost;
@@ -403,6 +405,9 @@ export function rankOptionCandidates({
       },
       spot,
       realtimeBsmMid: bsm.price,
+      underlyingEr: regime.blendedEr,
+      fastEr: regime.er15,
+      conviction: regime.conviction,
       dte,
       remHours,
       iv: solvedIv,

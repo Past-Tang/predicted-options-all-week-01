@@ -131,8 +131,14 @@ export function validatePredictedBindBytes(
   if (order.filled_qty !== '0') {
     throw new Error(`Bind order must remain unfilled (filled_qty="0"), got ${String(order.filled_qty)}`);
   }
+  if (order.seq !== undefined && (!Number.isInteger(order.seq) || order.seq < 1)) {
+    throw new Error(`Invalid order.seq in PREDICTED.json: ${String(order.seq)}`);
+  }
   if (receipt.version !== 1) {
     throw new Error(`Unsupported predicted.gg receipt version: ${String(receipt.version)}`);
+  }
+  if (receipt.server_time !== undefined && Number.isNaN(Date.parse(receipt.server_time))) {
+    throw new Error(`Invalid receipt.server_time RFC3339 timestamp: ${String(receipt.server_time)}`);
   }
   if (
     receipt.client_order_id !== order.client_order_id ||

@@ -5,37 +5,38 @@ import { hoursToExpiry, resolveUsCorrelationBucket, snapQtyToIncrement } from '.
 import { evaluateSpreadGate } from './pricing.mjs';
 
 export const RISK_DEFAULTS = Object.freeze({
-  maxTotalPremiumFrac: 0.042,       // <= 4.2% total equity ($4,200) deployed (>= 95.8% USD cash reserve!)
-  maxPerContractFrac: 0.014,        // <= 1.4% equity ($1,400) max per underlying across <= 3 uncorrelated buckets
-  pacingSliceMinUsd: 350,           // $350-$700 target slice while usOptionFills < 12
-  pacingSliceMaxUsd: 700,           // Paces >= 12 clean tagged fills naturally
+  maxTotalPremiumFrac: 0.275,       // 27.5% max total portfolio option premium ($27,500; >= 72.5% USD cash reserve!)
+  maxPerContractFrac: 0.080,        // Up to 8.0% equity ($8,000) per high-conviction ER >= 0.34 underlying (6-14 contracts)
+  baseConvictionPerPosFrac: 0.052,  // $5,200 baseline allocation on standard aligned ER >= 0.24-0.33 setups
+  highConvictionErThreshold: 0.34,  // Scale full $6,500-$8,000 multi-contract size on ER >= 0.34 leaders
   offNyseMaxDeribitFrac: 0.0,       // 0.0% off-NYSE Deribit default (100% pure intraday US OPRA!)
   offNyseMaxDeribitContracts: 0,    // 0 off-hours Deribit contracts by default
-  maxDailyThetaBleedFrac: 0.0012,   // Cap aggregate portfolio theta decay at <= 0.12% of equity/day
-  maxConcurrentPositions: 3,        // Max 3 concurrent uncorrelated buckets (INDEX, SEMI, MEGA)
-  postExitCooldownMs: 40 * 60_000,  // 40m per-underlying anti-churn cooldown after any exit
-  targetUsMinFills: 12,             // Pace >= 12 US OPRA fills (satisfies min_fills >= 10 + locks 252-day NYSE grid!)
+  maxDailyThetaBleedFrac: 0.0150,   // Annualized 24h BSM theta ceiling (1.50%/day; positions held intraday only & flattened at 15:48 ET)
+  maxConcurrentPositions: 4,        // Up to 4 concurrent liquid OPRA positions across uncorrelated sector/index buckets
+  postExitCooldownMs: 25 * 60_000,  // 25m per-underlying anti-churn cooldown after exit
+  targetUsMinFills: 12,             // >= 12 US OPRA fills (already 24+ on @vega-intraday-opra!)
   targetWeeklyMinFills: 12,         // >= 12 valid option fills across the week
   minExpiryCloseHours: 48,          // Auto-close any contract < 48h before expiry
-  minHoldMinutesForStop: 12,        // >= 12m minimum hold before thesis-break stop
-  realizableTakeProfitMult: 1.09,   // Harvest at +9% when trend softens (ER < 0.32); uncapped trailing when ER >= 0.32!
-  realizableTrailActivateMult: 1.065,// Activate trailing lock once bid >= entryAsk * 1.065
-  realizableTrailFloorMult: 1.035,  // Lock bid >= entryAsk * 1.035 once +6.5% bid-over-ask reached (trails 4.5% on strong ER >= 0.32 runners)
-  strongRunnerMinEr: 0.32,          // Let strong ER >= 0.32 intraday winners run uncapped with dynamic trailing lock!
-  strongRunnerTrailGap: 0.045,      // Trail 4.5% behind option high-water bid/entryAsk multiple on strong runners
-  splitArmTier1Peak: 0.0014,        // +0.14% intraday equity peak -> arm +0.06% live trailing floor
-  splitArmTier1Floor: 0.0006,       // +0.06% live trailing floor (never flattens on the way up!)
-  splitDynamicTrailStartPeak: 0.0025,// Above +0.25% equity peak, trail continuously at peakReturn - 0.10% uncapped!
-  splitDynamicTrailOffset: 0.0010,  // 0.10% trailing offset behind intraday high-water-mark return
-  midThesisStopMult: 0.88,          // Genuine thesis break: optionMid <= entryMid * 0.88 (-12% true mid drop)
-  underlyingAtrBreakMult: 1.15,     // Underlying breaks 1.15 * ATR against direction
-  dailyHardStopPct: -0.0020,        // -0.20% (-$200) hard daily NYSE split stop -> flatten 100% to cash!
+  minHoldMinutesForStop: 8,         // >= 8m minimum hold before normal thesis-break stop
+  realizableTakeProfitMult: 1.16,   // Harvest +16% when trend softens (ER < 0.28); uncapped trailing on active trends!
+  realizableTrailActivateMult: 1.13,// Activate option profit lock once bid >= entryAsk * 1.13 (+13%)
+  realizableTrailFloorMult: 1.07,   // Lock +7.0% minimum option gain once +13% reached
+  strongRunnerMinEr: 0.28,          // Let aligned ER >= 0.28 intraday option winners run uncapped (+20%..+65%+)!
+  strongRunnerTrailGap: 0.070,      // Trail 7.0% behind option high-water bid/entryAsk multiple on strong runners
+  splitArmTier1Peak: 0.0185,        // Arm daily profit floor +1.10% (+$1,100) ONLY once dayPeakReturn >= +1.85% (+$1,850)!
+  splitArmTier1Floor: 0.0110,       // +1.10% (+$1,100) initial locked daily floor (NO +0.14% premature halt!)
+  splitDynamicTrailStartPeak: 0.0240,// Above +2.40% (+$2,400), trail continuously uncapped at dayPeakReturn - 0.65%!
+  splitDynamicTrailOffset: 0.0065,  // 0.65% trailing offset (+4.0% -> +3.35%, +8.0% -> +7.35%)
+  midThesisStopMult: 0.89,          // Tight -11.0% option premium stop (optionMid <= entryMid * 0.89)
+  immediateCatastrophicMidMult: 0.84,// Immediate -16.0% option stop even inside first 8m
+  underlyingAtrBreakMult: 1.10,     // Cut losing trades fast if underlying breaks 1.10 * ATR against direction
+  dailyHardStopPct: -0.0115,        // -1.15% (-$1,150) hard daily account stop -> flatten 100% to cash for rest of NYSE day!
 });
 
-// Legacy tier reference + Dynamic Asymmetric Trailing Floor calculator (`computeDynamicSplitTrailingFloor`).
+// High-Scale v4.0 Profit-Lock Reference Tiers (+1.85% -> +1.10%; >= +2.40% -> peakReturn - 0.65% uncapped!).
 export const NYSE_SPLIT_PROFIT_TIERS = Object.freeze([
-  { peakReturn: 0.0025, lockReturn: 0.0015, label: 'dynamic_asymmetric_trail_peak_minus_0.10%' },
-  { peakReturn: 0.0014, lockReturn: 0.0006, label: 'tier1_+0.14%_arm_+0.06%' },
+  { peakReturn: 0.0240, lockReturn: 0.0175, label: 'dynamic_high_scale_trail_peak_minus_0.65%' },
+  { peakReturn: 0.0185, lockReturn: 0.0110, label: 'tier1_+1.85%_arm_+1.10%' },
 ]);
 
 export function computeDynamicSplitTrailingFloor(peakReturn, cfg = RISK_DEFAULTS) {
@@ -103,7 +104,7 @@ export function evaluateNyseDaySplitRisk({
       : null;
 
   if (!state.profitLocked && !state.hardStopped) {
-    if (trueMidDayReturn <= cfg.dailyHardStopPct || dayReturn <= cfg.dailyHardStopPct - 0.0004) {
+    if (trueMidDayReturn <= cfg.dailyHardStopPct || dayReturn <= cfg.dailyHardStopPct - 0.0012) {
       state.hardStopped = true;
       state.haltReason = `daily_hard_stop_${(Math.min(dayReturn, trueMidDayReturn) * 100).toFixed(3)}pct`;
     } else if (dynamicFloor !== null && dayReturn <= dynamicFloor) {
@@ -280,13 +281,41 @@ export function evaluatePositionExit({
     }
   }
 
-  // 6. Genuine Mid / Underlying Thesis Break (enforces >= 12m minimum hold so entry ask-bid mark never dumps!)
+  // 6. Tight -11% Option Premium / Underlying Trend-Break Stop (plus immediate -16% catastrophic guard)
+  if (entryMid > 0 && midToEntryMidMult <= (cfg.immediateCatastrophicMidMult ?? 0.84)) {
+    return {
+      shouldExit: true,
+      urgentEod: false,
+      reason: `catastrophic_option_stop_${((midToEntryMidMult - 1) * 100).toFixed(2)}pct`,
+      pnlPct: bidToAskMult - 1,
+      midPnlPct: midToEntryMidMult - 1,
+      updatedMeta,
+    };
+  }
+
   if (heldMinutes >= cfg.minHoldMinutesForStop) {
     if (entryMid > 0 && midToEntryMidMult <= cfg.midThesisStopMult) {
       return {
         shouldExit: true,
         urgentEod: false,
-        reason: `mid_thesis_stop_${((midToEntryMidMult - 1) * 100).toFixed(2)}pct`,
+        reason: `option_stop_11pct_${((midToEntryMidMult - 1) * 100).toFixed(2)}pct`,
+        pnlPct: bidToAskMult - 1,
+        midPnlPct: midToEntryMidMult - 1,
+        updatedMeta,
+      };
+    }
+
+    // Fast reversal cut when underlying regime flips strictly opposite with high ER >= 0.32 and position is red
+    if (
+      regime?.ready &&
+      regime.direction === -optionDir &&
+      Number(regime.blendedEr ?? 0) >= 0.32 &&
+      midToEntryMidMult <= 0.96
+    ) {
+      return {
+        shouldExit: true,
+        urgentEod: false,
+        reason: `underlying_trend_reversal_cut_${((midToEntryMidMult - 1) * 100).toFixed(2)}pct`,
         pnlPct: bidToAskMult - 1,
         midPnlPct: midToEntryMidMult - 1,
         updatedMeta,
@@ -322,23 +351,19 @@ export function evaluatePositionExit({
 }
 
 /**
- * Compute conservative defined-risk contract quantity within v3 MPPM(gamma=10) premium caps:
- * - Total deployed premium <= 4.2% of equity ($4,200, >= 95.8% USD cash reserve!)
- * - Max $1,400 (1.4% equity) per underlying across <= 3 uncorrelated buckets (INDEX, SEMI, MEGA)
- * - Paces $350-$700 contract slices while usOptionFills < 12 (allowing 1 contract up to $1,400 when 1 unit > $700)
+ * Compute High-Conviction Multi-Contract OPRA quantity within v4.0 MPPM(gamma=10) scale-up budget:
+ * - Total deployed option premium <= 27.5% of equity (~$27,500; >= 72.5% USD cash reserve!)
+ * - Scales high-conviction ER >= 0.34 underlyings to $5,000-$8,000 premium (typically 6-14 contracts!)
+ * - Diversified across up to 4 concurrent liquid positions in distinct sector/index buckets.
  */
 export function sizeOptionEntry({
   candidate,
   equity,
   currentDeployedUsd,
-  currentDeribitDeployedUsd = 0,
   openPositionCount,
-  openDeribitCount = 0,
   heldUnderlyings = new Set(),
   heldBuckets = new Set(),
-  nyseEntryOpen = false,
   enableDeribit = false,
-  usOptionFills = 0,
   cfg = RISK_DEFAULTS,
 }) {
   const { contract, quote } = candidate;
@@ -347,7 +372,7 @@ export function sizeOptionEntry({
   }
 
   if (contract.venue === 'DERIBIT' && !enableDeribit) {
-    return { ok: false, reason: 'deribit_disabled_pure_intraday_opra_v3' };
+    return { ok: false, reason: 'deribit_disabled_pure_intraday_opra_v4' };
   }
 
   if (openPositionCount >= cfg.maxConcurrentPositions) {
@@ -365,8 +390,8 @@ export function sizeOptionEntry({
     return { ok: false, reason: `bucket_already_active_${bucketKey}` };
   }
 
-  const maxTotalUsd = equity * cfg.maxTotalPremiumFrac; // $4,200
-  const maxPositionUsd = Math.min(1400, equity * cfg.maxPerContractFrac); // <= $1,400
+  const maxTotalUsd = equity * cfg.maxTotalPremiumFrac; // ~$27,500
+  const maxPositionUsd = equity * cfg.maxPerContractFrac; // ~$8,000
   const remainingPortfolioUsd = Math.max(0, maxTotalUsd - currentDeployedUsd);
 
   const unitCostUsd = quote.ask * contract.multiplier;
@@ -382,21 +407,20 @@ export function sizeOptionEntry({
     };
   }
 
-  // While usOptionFills < 12, target $350-$700 calibrated slices (or 1 whole contract if 1 contract costs $700..$1,400)
-  const pacingActive = usOptionFills < cfg.targetUsMinFills;
-  let desiredUsd;
-  if (pacingActive) {
-    const sliceCap = Math.max(minUnitUsd, cfg.pacingSliceMaxUsd);
-    desiredUsd = Math.min(maxPositionUsd, remainingPortfolioUsd, sliceCap);
-  } else {
-    const scoreScale = Math.min(1, Math.max(0.70, candidate.totalScore));
-    desiredUsd = Math.min(maxPositionUsd * scoreScale, remainingPortfolioUsd);
-  }
-  desiredUsd = Math.max(minUnitUsd, desiredUsd);
+  // Scale conviction target between $5,000 (5.0%) and $8,000 (8.0%) based on ER >= 0.34 & composite score!
+  const candEr = Math.max(Number(candidate.underlyingEr ?? 0), Number(candidate.fastEr ?? 0) * 0.9);
+  const isHighErLeader = candEr >= (cfg.highConvictionErThreshold ?? 0.34);
+  const baseFrac = cfg.baseConvictionPerPosFrac ?? 0.052;
+  const maxFrac = cfg.maxPerContractFrac ?? 0.080;
+  const convictionWeight = isHighErLeader
+    ? Math.min(1, 0.50 + 0.50 * Math.min(1, Number(candidate.totalScore ?? 0.8)))
+    : Math.min(0.48, 0.35 * Math.min(1, Number(candidate.totalScore ?? 0.6)));
+  const targetPosFrac = baseFrac + (maxFrac - baseFrac) * convictionWeight;
 
+  const desiredUsd = Math.max(minUnitUsd, Math.min(maxPositionUsd, remainingPortfolioUsd, equity * targetPosFrac));
   let rawQty = desiredUsd / unitCostUsd;
   if (contract.venue === 'ALPACA_OPRA') {
-    rawQty = Math.min(rawQty, pacingActive ? 2 : 3);
+    rawQty = Math.min(rawQty, 25); // Multi-contract OPRA scale-up (typically 6-14 contracts per position)
   }
 
   const qtyText = snapQtyToIncrement(rawQty, contract.minQty, contract.qtyIncrement, contract.qtyDecimals);

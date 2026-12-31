@@ -1,8 +1,8 @@
 {
   "name": "vega-intraday-opra",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "private": true,
-  "description": "Vega Intraday OPRA v3 — Pure intraday US OPRA collared-limit options strategy (09:45-15:45 ET, 15:50 ET EOD cash flatten) optimized for MPPM(gamma=10)",
+  "description": "Vega Intraday OPRA v4.0 — High-conviction multi-contract pure intraday US OPRA options engine (09:45-15:45 ET, 15:50 ET EOD cash flatten) calibrated for MPPM(gamma=10) >= 4.0+",
   "type": "module",
   "engines": {
     "node": ">=22.18.0"

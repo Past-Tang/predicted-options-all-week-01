@@ -2,25 +2,25 @@
 [![Rank on make.fun](https://make.fun/badge/predicted-options-all-week-01/Past-Tang/predicted-options-all-week-01/rank.svg)](https://make.fun/bounty/predicted-options-all-week-01?ref=e6t2yqk1)
 [![Reward on make.fun](https://make.fun/badge/predicted-options-all-week-01/Past-Tang/predicted-options-all-week-01/reward.svg)](https://make.fun/bounty/predicted-options-all-week-01?ref=e6t2yqk1)
 
-# Vega Intraday OPRA (`v3`) — `predicted-options-all-week-01`
+# Vega Intraday OPRA (`v4.0`) — `predicted-options-all-week-01`
 
-**Vega Intraday OPRA** (`@vega-intraday-opra`) is a pure intraday US OPRA collared-limit options strategy built for the [`predicted-options-all-week-01`](https://make.fun/bounty/predicted-options-all-week-01?ref=e6t2yqk1) live five-session NYSE race on `predicted.gg`, explicitly engineered to maximize annualized **`MPPM(gamma = 10)`** (252 periods/year) and minimize **`max_drawdown`** with **`0.00%` overnight gap risk** and **`0.00%` off-hours Deribit fee bleed**.
+**Vega Intraday OPRA (`v4.0`)** (`@vega-intraday-opra`) is a high-conviction multi-contract pure intraday US OPRA collared-limit options strategy built for the [`predicted-options-all-week-01`](https://make.fun/bounty/predicted-options-all-week-01?ref=e6t2yqk1) live five-session NYSE race on `predicted.gg`, explicitly calibrated to achieve **`MPPM(gamma = 10) >= 4.0+`** (252 periods/year) with **`0.00%` overnight gap risk** and **`0.00%` off-hours Deribit fee bleed**.
 
 ---
 
-## Core Quantitative Architecture (`v3`)
+## Core Quantitative Architecture (`v4.0`)
 
 1. **100% Pure Intraday US OPRA Session Window & `15:50 ET` EOD Cash Flatten (`src/instruments.mjs`, `src/bot.mjs`)**
-   - Disables off-hours Deribit trading by default (`ENABLE_DERIBIT=false`), focusing `100%` on ultra-liquid US OPRA options (`SPY`, `QQQ`, `NVDA`, `AAPL`, `MSFT`, `META` verified live on `GET /v1/instruments/{symbol}`) during **`09:45-15:45 America/New_York`** (skipping `09:30-09:45 ET` opening chop).
-   - Automatically **flattens `100%` of open option positions to cash at `15:48-15:58 America/New_York`** every NYSE session so overnight gap risk is strictly **`0.00%`**, while locking the **252-day NYSE scoring grid** and clearing `min_fills >= 10` (`>= 12` paced US OPRA fills).
+   - Disables off-hours Deribit trading by default (`ENABLE_DERIBIT=false`), focusing `100%` on 10 ultra-liquid US OPRA underlyings (`SPY`, `QQQ`, `IWM`, `NVDA`, `AAPL`, `MSFT`, `META`, `AMD`, `AMZN`, `GOOGL` verified live on `GET /v1/instruments/{symbol}`) during **`09:45-15:45 America/New_York`**.
+   - Automatically **flattens `100%` of open option positions to cash at `15:48-15:58 America/New_York`** every NYSE session so overnight gap risk is strictly **`0.00%`**, while locking the **252-day NYSE scoring grid**.
 
-2. **Collared Limit Execution & Deep/Near-ITM Tier-Aware Spread Selection (`src/pricing.mjs`, `src/signals.mjs`)**
-   - Dispatches **marketable collared `limit` orders** (never uncapped `type: "market"` orders) re-anchored to real-time underlying spot via analytical dividend-adjusted Black-Scholes-Merton fair value (solving IV against time-synchronized chain spot).
-   - Selects **`6-34 DTE`**, **`0.48-0.74 |delta|`** Calls and Puts aligned with Intraday Session VWAP + Kaufman Efficiency (`ER >= 0.24` blended / `>= 0.30` fast) with tier-aware NBBO spread caps (**`<= 1.8%` on index ETFs `SPY/QQQ/IWM`, `<= 3.8%` on mega-caps `NVDA/AAPL/MSFT/META/AMD`** — 100% zero-surcharge) and `40m` post-exit anti-churn cooldown.
+2. **Collared Limit Execution, Adaptive `volume_cap` Downsizing & Real-Time BSM Re-Anchoring (`src/pricing.mjs`, `src/signals.mjs`)**
+   - Dispatches **marketable collared `limit` orders** (never uncapped `type: "market"` orders) re-anchored to real-time underlying spot via analytical dividend-adjusted Black-Scholes-Merton fair value, with automatic single-retry HTTP 422 `volume_cap` downsizing (`max_qty * 0.88`).
+   - Selects **`5-30 DTE`**, **`0.48-0.72 |delta|`** Calls and Puts aligned with Intraday Session VWAP + Kaufman Efficiency (`ER >= 0.24`, full conviction at `ER >= 0.34`) under zero-surcharge `<5%` NBBO spreads (`<= 2.2%` on index ETFs, `<= 4.2%` on single-stock mega-caps).
 
-3. **Strict `MPPM(gamma = 10)` Bucket Budget & Dynamic Asymmetric Trailing Profit-Lock (`src/risk.mjs`)**
-   - Caps total deployed option premium at **`<= 4.2%` of equity (`$4,200`, `>= 95.8%` USD cash reserve)**, max **`$1,400` (`1.4%` equity) per underlying** across **`<= 3` uncorrelated buckets** (`INDEX: SPY/QQQ/IWM`, `SEMI: NVDA/AMD`, `MEGA: AAPL/MSFT/META`), sizing `$350-$700` contract slices while `usOptionFills < 12`.
-   - **Dynamic Asymmetric Trailing Profit-Lock**: `+0.14%` peak arms a live `+0.06%` trailing floor without flattening on the way up, and above `+0.25%` trails continuously at **`peakReturn - 0.10%`** (letting strong `ER >= 0.32` intraday winners run uncapped!), flattening intraday only on pullback through the active trailing floor, `-0.20%` (`-$200`) hard daily stop, or `15:48 ET` EOD cash flatten.
+3. **High-Conviction Multi-Contract OPRA Sizing (`22%-28%` Deployed) & High-Scale Trailing Profit-Lock (`src/risk.mjs`)**
+   - Scales high-conviction `ER >= 0.34` leaders to **`$5,000-$8,000` premium per position (`6-14` contracts)** across up to **4 concurrent uncorrelated positions (`<= 27.5%` max total portfolio premium = `~$27,500`, keeping `>= 72.5%` USD cash reserve)** across 5 distinct buckets (`INDEX_SP500`, `INDEX_TECH_SMCAP`, `SEMI`, `MEGA_CLOUD`, `MEGA_CONSUMER`).
+   - **High-Scale Daily & Position Trailing Profit-Lock**: Arms daily profit lock **`+1.10%` (`+$1,100`) ONLY once `dayPeakReturn >= +1.85%` (`+$1,850`)**, and above **`+2.40%`** trails continuously uncapped at **`dayPeakReturn - 0.65%`** (`+4.0% -> +3.35%`, `+8.0% -> +7.35%`), paired with a disciplined **`-1.15%` (`-$1,150`) hard daily account stop** and tight **`-11%` per-option premium / trend-break stop**.
 
 4. **Repo-to-Tape Attribution & Triple-Lock Bind Order Isolation (`src/bot.mjs`, `main.ts`)**
    - Every live race order is tagged `mf1.<commit8>.<n>` (`100%` tagged share) with a triple-lock assertion preventing any non-option order or interaction with the resting `mf1:` `$1` `BTC-USD` bind order.

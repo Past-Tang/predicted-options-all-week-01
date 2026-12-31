@@ -53,7 +53,7 @@ import { analyzeUnderlyingRegime, rankOptionCandidates } from './signals.mjs';
 
 const COMMIT8_RE = /^[0-9a-f]{8}$/i;
 const RACE_ORDER_TAG_RE = /^mf1\.[0-9a-f]{8}\.\d+$/;
-const DEFAULT_US_UNDERLYINGS = ['SPY', 'QQQ', 'IWM', 'NVDA', 'AAPL', 'MSFT', 'META', 'AMD'];
+const DEFAULT_US_UNDERLYINGS = ['SPY', 'QQQ', 'IWM', 'NVDA', 'AAPL', 'MSFT', 'META', 'AMD', 'AMZN', 'GOOGL'];
 const DEFAULT_DERIBIT_UNDERLYINGS = ['BTC_USDC', 'ETH_USDC'];
 
 /**
@@ -233,7 +233,16 @@ export function createPredictedClient({ baseUrl, apiKey, dryRun = false }) {
     });
     const text = await res.text();
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status} POST /v1/orders: ${text.slice(0, 320)}`);
+      let errorDoc = null;
+      try {
+        errorDoc = text ? JSON.parse(text) : null;
+      } catch {
+        errorDoc = null;
+      }
+      const err = new Error(`HTTP ${res.status} POST /v1/orders: ${text.slice(0, 320)}`);
+      err.status = res.status;
+      err.errorDoc = errorDoc;
+      throw err;
     }
     return JSON.parse(text);
   }
@@ -262,6 +271,37 @@ export function createPredictedClient({ baseUrl, apiKey, dryRun = false }) {
   }
 
   return { apiGet, submitOptionOrder, cancelOptionOrder, metrics };
+}
+
+/**
+ * Submit an option order with automatic single-retry downsizing (`max_qty * 0.88`) on HTTP 422 `volume_cap`.
+ */
+export async function submitWithVolumeCapAdaptation({ client, botState, commit8, orderReq, contract }) {
+  try {
+    const res = await client.submitOptionOrder(orderReq);
+    return { res, finalOrderReq: orderReq, downsized: false };
+  } catch (err) {
+    const details = err?.errorDoc?.details;
+    if (err?.status === 422 && details?.reason === 'volume_cap') {
+      const maxQty = Number(details.max_qty ?? 0);
+      const adaptedQty =
+        maxQty > 0
+          ? snapQtyToIncrement(maxQty * 0.88, contract.minQty, contract.qtyIncrement, contract.qtyDecimals)
+          : null;
+      if (adaptedQty && Number(adaptedQty) >= contract.minQty && Number(adaptedQty) < Number(orderReq.qty)) {
+        botState.seq += 1;
+        const retryReq = {
+          ...orderReq,
+          client_order_id: `mf1.${commit8}.${botState.seq}`,
+          qty: adaptedQty,
+        };
+        const res = await client.submitOptionOrder(retryReq);
+        return { res, finalOrderReq: retryReq, downsized: true };
+      }
+      err.shortBackoffMs = 90_000;
+    }
+    throw err;
+  }
 }
 
 /**
@@ -425,7 +465,7 @@ export async function runStrategyCycle({
     if (usChainsCache.has(underlying)) return usChainsCache.get(underlying);
     const data = marketOverrides?.usChains?.[underlying]
       ? marketOverrides.usChains[underlying]
-      : await yahooChain.fetchOptionChain(underlying, { minDte: 6, maxDte: 34, nowMs });
+      : await yahooChain.fetchOptionChain(underlying, { minDte: 5, maxDte: 30, nowMs });
     usChainsCache.set(underlying, data);
     return data;
   }
@@ -528,18 +568,26 @@ export async function runStrategyCycle({
           time_in_force: 'day',
         };
         try {
-          const res = await client.submitOptionOrder(orderReq);
+          const { res, finalOrderReq } = await submitWithVolumeCapAdaptation({
+            client,
+            botState,
+            commit8: config.commit8,
+            orderReq,
+            contract: pos.contract,
+          });
           if (!config.dryRun) {
             diagnostics.liveOrdersSent += 1;
             botState.ordersSubmitted += 1;
-            botState.lastExitAtByUnderlying[pos.contract.underlying] = nowMs;
-            delete botState.positionsMeta[pos.symbol];
+            if (Number(finalOrderReq.qty) >= pos.qty - 1e-9) {
+              botState.lastExitAtByUnderlying[pos.contract.underlying] = nowMs;
+              delete botState.positionsMeta[pos.symbol];
+            }
           }
-          diagnostics.plannedOrders.push({ action: 'EXIT', reason: exitEval.reason, order: orderReq });
-          actions.push({ type: 'exit', reason: exitEval.reason, order: orderReq, response: res });
+          diagnostics.plannedOrders.push({ action: 'EXIT', reason: exitEval.reason, order: finalOrderReq });
+          actions.push({ type: 'exit', reason: exitEval.reason, order: finalOrderReq, response: res });
           continue;
         } catch (err) {
-          botState.rejectBackoffBySymbol[pos.symbol] = nowMs + 10 * 60_000;
+          botState.rejectBackoffBySymbol[pos.symbol] = nowMs + (err.shortBackoffMs ?? 10 * 60_000);
           diagnostics.skippedReasons.push(`exit_err_${pos.symbol}:${err.message}`);
         }
       }
@@ -603,7 +651,7 @@ export async function runStrategyCycle({
     return { diagnostics, actions, equity, trueMidEquity, nyseSplitKey, nyseEntryOpen };
   }
 
-  const maxContractBudgetUsd = Math.min(1400, equity * config.risk.maxPerContractFrac);
+  const maxContractBudgetUsd = equity * config.risk.maxPerContractFrac; // ~$8,000 per underlying (6-14 contracts!)
   const allRankedCandidates = [];
 
   // 7A. PURE INTRADAY US OPRA DISCOVERY (`09:45-15:45 America/New_York` ONLY!)
@@ -734,17 +782,12 @@ export async function runStrategyCycle({
 
   allRankedCandidates.sort((a, b) => b.totalScore - a.totalScore);
 
-  const minScoreThreshold =
-    usPriorityMode
-      ? 0.44
-      : botState.totalOptionFills < config.risk.targetWeeklyMinFills
-        ? 0.50
-        : 0.58;
+  const minScoreThreshold = 0.50;
 
-  // Submit at most 2 uncorrelated collared-limit entries per cycle
+  // Submit up to 3 high-conviction uncorrelated multi-contract entries per cycle (up to 4 concurrent positions)
   let entriesThisCycle = 0;
   for (const cand of allRankedCandidates) {
-    if (entriesThisCycle >= 2) break;
+    if (entriesThisCycle >= 3 || activePositionCount >= config.risk.maxConcurrentPositions) break;
     if (cand.totalScore < minScoreThreshold) continue;
     if (cand.contract.venue === 'ALPACA_OPRA' && !nyseEntryOpen) continue;
 
@@ -752,14 +795,10 @@ export async function runStrategyCycle({
       candidate: cand,
       equity,
       currentDeployedUsd,
-      currentDeribitDeployedUsd,
       openPositionCount: activePositionCount,
-      openDeribitCount: activeDeribitCount,
       heldUnderlyings,
       heldBuckets,
-      nyseEntryOpen,
       enableDeribit: config.enableDeribit,
-      usOptionFills: botState.usOptionFills,
       cfg: config.risk,
     });
 
@@ -799,8 +838,17 @@ export async function runStrategyCycle({
     };
 
     try {
-      const res = await client.submitOptionOrder(orderReq);
+      const { res, finalOrderReq, downsized } = await submitWithVolumeCapAdaptation({
+        client,
+        botState,
+        commit8: config.commit8,
+        orderReq,
+        contract: cand.contract,
+      });
+      const finalQtyNum = Number(finalOrderReq.qty);
+      const finalPremiumUsd = finalQtyNum * cand.quote.ask * cand.contract.multiplier;
       const candRegime = regimes.get(cand.contract.underlying);
+
       if (!config.dryRun) {
         diagnostics.liveOrdersSent += 1;
         botState.ordersSubmitted += 1;
@@ -817,17 +865,17 @@ export async function runStrategyCycle({
         };
       }
 
-      currentDeployedUsd += sizing.estimatedPremiumUsd;
+      currentDeployedUsd += finalPremiumUsd;
       activePositionCount += 1;
       if (cand.contract.venue === 'DERIBIT') {
         activeDeribitCount += 1;
-        currentDeribitDeployedUsd += sizing.estimatedPremiumUsd;
+        currentDeribitDeployedUsd += finalPremiumUsd;
       }
       heldUnderlyings.add(cand.contract.underlying);
       if (sizing.bucketKey) heldBuckets.add(sizing.bucketKey);
       entriesThisCycle += 1;
       portfolioGreekItems.push({
-        qty: sizing.qtyNum,
+        qty: finalQtyNum,
         multiplier: cand.contract.multiplier,
         spot: cand.spot,
         greeks: cand.greeks,
@@ -836,17 +884,18 @@ export async function runStrategyCycle({
       diagnostics.plannedOrders.push({
         action: 'ENTER_LONG',
         bucket: sizing.bucketKey,
+        downsized,
         score: Number(cand.totalScore.toFixed(4)),
         spreadPct: Number((cand.quote.spreadRatio * 100).toFixed(2)),
         roundTripCostPct: Number(((cand.roundTripCostFrac ?? 0) * 100).toFixed(2)),
         delta: Number(cand.greeks.delta.toFixed(3)),
         ivPct: Number((cand.iv * 100).toFixed(1)),
-        premiumUsd: Number(sizing.estimatedPremiumUsd.toFixed(2)),
-        order: orderReq,
+        premiumUsd: Number(finalPremiumUsd.toFixed(2)),
+        order: finalOrderReq,
       });
-      actions.push({ type: 'entry', candidate: cand, sizing, order: orderReq, response: res });
+      actions.push({ type: 'entry', candidate: cand, sizing, order: finalOrderReq, response: res });
     } catch (err) {
-      botState.rejectBackoffBySymbol[cand.contract.symbol] = nowMs + 10 * 60_000;
+      botState.rejectBackoffBySymbol[cand.contract.symbol] = nowMs + (err.shortBackoffMs ?? 10 * 60_000);
       diagnostics.skippedReasons.push(`entry_err_${cand.contract.symbol}:${err.message}`);
     }
   }
@@ -946,7 +995,7 @@ async function main() {
   const yahooChain = new YahooOptionChainClient();
 
   console.log(
-    `[Vega Intraday OPRA v3] starting (dryRun=${config.dryRun}, once=${config.runOnce}, enableDeribit=${config.enableDeribit}, commit8=${config.commit8}, stateFile=${config.stateFilePath})`,
+    `[Vega Intraday OPRA v4.0] starting (dryRun=${config.dryRun}, once=${config.runOnce}, enableDeribit=${config.enableDeribit}, commit8=${config.commit8}, stateFile=${config.stateFilePath})`,
   );
 
   while (true) {

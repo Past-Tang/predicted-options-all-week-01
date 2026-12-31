@@ -10,13 +10,13 @@ const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
 // Hard zero-surcharge & round-trip friction caps:
 // - Deribit: ((ask - bid) + 2 * min(0.0003 * underlyingPrice, 0.125 * ask)) / ask <= 0.030 (3.0%)
 // - US OPRA: ((ask - bid) + 2 * perShareOneWayFee) / ask <= 0.025 (2.5%)
-export const MAX_ENTRY_SPREAD_RATIO = 0.018; // <= 1.8% NBBO spread on index ETFs (SPY/QQQ/IWM)
-export const MAX_SINGLE_STOCK_SPREAD_RATIO = 0.038; // <= 3.8% NBBO spread on mega-caps (NVDA/AAPL/MSFT/META/AMD; <5% zero-surcharge!)
+export const MAX_ENTRY_SPREAD_RATIO = 0.022; // <= 2.2% NBBO spread on index ETFs (SPY/QQQ/IWM)
+export const MAX_SINGLE_STOCK_SPREAD_RATIO = 0.042; // <= 4.2% NBBO spread on liquid mega-caps (<5% zero-surcharge!)
 export const MAX_DERIBIT_ENTRY_SPREAD_RATIO = 0.042; // <= 4.2% if Deribit ever explicitly enabled
 export const MAX_DERIBIT_ROUND_TRIP_COST_FRAC = 0.030; // <= 3.0% total spread + 2x coin fee
-export const MAX_US_ROUND_TRIP_COST_FRAC = 0.024; // <= 2.4% on index ETFs
-export const MAX_SINGLE_STOCK_ROUND_TRIP_COST_FRAC = 0.042; // <= 4.2% on single-stock mega-caps
-export const MAX_US_TIGHT_DOLLAR_SPREAD = 0.05; // <= $0.05 penny/nickel tight spread
+export const MAX_US_ROUND_TRIP_COST_FRAC = 0.028; // <= 2.8% on index ETFs
+export const MAX_SINGLE_STOCK_ROUND_TRIP_COST_FRAC = 0.046; // <= 4.6% on single-stock mega-caps
+export const MAX_US_TIGHT_DOLLAR_SPREAD = 0.06; // <= $0.06 penny/nickel tight spread
 export const MAX_EXIT_SPREAD_RATIO = 0.096; // predicted.gg accepts up to 10% (or <= $0.10)
 
 const US_DIVIDEND_YIELDS = Object.freeze({
@@ -25,7 +25,12 @@ const US_DIVIDEND_YIELDS = Object.freeze({
   IWM: 0.0115,
   DIA: 0.0145,
   AAPL: 0.0045,
+  MSFT: 0.0072,
+  META: 0.0030,
   NVDA: 0.0003,
+  AMZN: 0.0,
+  GOOGL: 0.0045,
+  AMD: 0.0,
 });
 
 export function dividendYieldForUnderlying(underlying) {
@@ -598,7 +603,7 @@ export class YahooOptionChainClient {
     return { cookie: this.cookie, crumb: this.crumb };
   }
 
-  async fetchOptionChain(underlying, { minDte = 10, maxDte = 35, nowMs = Date.now() } = {}) {
+  async fetchOptionChain(underlying, { minDte = 5, maxDte = 30, nowMs = Date.now() } = {}) {
     let session = await this.ensureSession(false);
     const hosts = ['https://query2.finance.yahoo.com', 'https://query1.finance.yahoo.com'];
     const fetchUrl = async (dateEpoch = null) => {
