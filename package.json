@@ -1,8 +1,8 @@
 {
   "name": "vega-intraday-opra",
-  "version": "4.0.0",
+  "version": "5.0.0",
   "private": true,
-  "description": "Vega Intraday OPRA v4.0 — High-conviction multi-contract pure intraday US OPRA options engine (09:45-15:45 ET, 15:50 ET EOD cash flatten) calibrated for MPPM(gamma=10) >= 4.0+",
+  "description": "Vega Intraday OPRA v5.0 — Fair-drift multi-wave US OPRA options engine (<= 1.15% spread gate, inside-spread passive limits, 240s cache resilience & common-factor MPPM(gamma=10) stress sizing)",
   "type": "module",
   "engines": {
     "node": ">=22.18.0"

@@ -5,6 +5,12 @@ const OCC_REGEX = /^([A-Z]{1,6})(\d{2})(\d{2})(\d{2})([CP])(\d{8})$/;
 const DERIBIT_REGEX = /^(BTC|ETH)_USDC-(\d{1,2})([A-Z]{3})(\d{2})-(\d+(?:\.\d+)?)-([CP])$/;
 const INDEX_ETF_SET = new Set(['SPY', 'QQQ', 'IWM', 'DIA']);
 const PRIMARY_US_GRID_ETFS = new Set(['SPY', 'QQQ']);
+
+// Strict v5.0 buy allowlist: ultra-tight-spread liquid underlyings only.
+// Legacy holdings outside this set remain parsable and closable during reconciliation/flatten.
+export const DEFAULT_US_BUY_ALLOWLIST = Object.freeze(['SPY', 'QQQ', 'IWM', 'NVDA', 'AAPL', 'TSLA']);
+const DEFAULT_US_BUY_ALLOWLIST_SET = new Set(DEFAULT_US_BUY_ALLOWLIST);
+
 const US_BUCKET_MAP = Object.freeze({
   SPY: 'INDEX_SP500',
   DIA: 'INDEX_SP500',
@@ -18,7 +24,59 @@ const US_BUCKET_MAP = Object.freeze({
   GOOGL: 'MEGA_CLOUD',
   AAPL: 'MEGA_CONSUMER',
   META: 'MEGA_CONSUMER',
+  TSLA: 'EV_GROWTH',
 });
+
+export function isAllowedUsBuyUnderlying(symbol, customAllowlist = null) {
+  const clean = String(symbol ?? '').trim().toUpperCase();
+  if (!clean) return false;
+  if (customAllowlist) {
+    const allowedSet = customAllowlist instanceof Set
+      ? customAllowlist
+      : new Set(Array.from(customAllowlist, (s) => String(s).trim().toUpperCase()));
+    return allowedSet.has(clean) && DEFAULT_US_BUY_ALLOWLIST_SET.has(clean);
+  }
+  return DEFAULT_US_BUY_ALLOWLIST_SET.has(clean);
+}
+
+/**
+ * Classify a US option ticket against both the v5.0 buy allowlist and the hard `<= 1.15%` spread cap.
+ */
+export function evaluateUsBuyTicketGate({
+  symbol,
+  spreadRatio,
+  customAllowlist = null,
+  maxSpreadRatio = 0.0115,
+}) {
+  const parsed = parseOccSymbol(symbol);
+  if (!parsed) {
+    return {
+      ok: false,
+      allowlistOk: false,
+      spreadOk: false,
+      underlying: null,
+      reason: 'invalid_occ_symbol',
+    };
+  }
+  const allowlistOk = isAllowedUsBuyUnderlying(parsed.underlying, customAllowlist);
+  const s = Number(spreadRatio);
+  const spreadOk = Number.isFinite(s) && s >= 0 && s <= maxSpreadRatio + 1e-9;
+  let reason = 'ok';
+  if (!allowlistOk && !spreadOk) {
+    reason = 'universe_and_spread_fail';
+  } else if (!allowlistOk) {
+    reason = 'universe_fail';
+  } else if (!spreadOk) {
+    reason = 'spread_fail';
+  }
+  return {
+    ok: allowlistOk && spreadOk,
+    allowlistOk,
+    spreadOk,
+    underlying: parsed.underlying,
+    reason,
+  };
+}
 
 export function isIndexEtfUnderlying(symbol) {
   return INDEX_ETF_SET.has(String(symbol ?? '').trim().toUpperCase());
@@ -57,6 +115,22 @@ export const NYSE_HOLIDAYS = new Set([
   '2027-02-15', // Presidents' Day
   '2027-03-26', // Good Friday
 ]);
+
+// NYSE Scheduled 13:00 ET Early-Close Half-Days.
+export const NYSE_HALF_DAYS = new Set([
+  '2026-11-27',
+  '2026-12-24',
+  '2027-07-02',
+  '2027-11-26',
+  '2027-12-24',
+]);
+
+// Frozen splits where new opening trades are permanently disabled (Dec 31 NYE cash preservation lock).
+export const FROZEN_NYSE_SPLITS = new Set(['2026-12-31']);
+
+export function isFrozenNyseSplit(splitKey) {
+  return FROZEN_NYSE_SPLITS.has(String(splitKey ?? '').trim());
+}
 
 // Official 5 NYSE trading-day splits of predicted-options-all-week-01.
 export const RACE_NYSE_SPLITS = [
@@ -106,6 +180,37 @@ export function isValidOptionSymbol(symbol) {
   return isOccOptionSymbol(symbol) || isDeribitOptionSymbol(symbol);
 }
 
+function isValidCalendarDate(year, month, day) {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  return (
+    probe.getUTCFullYear() === year &&
+    probe.getUTCMonth() === month - 1 &&
+    probe.getUTCDate() === day
+  );
+}
+
+/**
+ * Resolve a New York local wall-clock timestamp (e.g. 16:00:00 America/New_York on expiration date)
+ * accurately to UTC epoch ms across both EST (-05:00) and EDT (-04:00).
+ */
+export function resolveNewYorkWallTimeUtcMs(year, month, day, hour = 16, minute = 0, second = 0) {
+  let guessMs = Date.UTC(year, month - 1, day, hour + 5, minute, second);
+  for (let pass = 0; pass < 2; pass++) {
+    const ny = getNewYorkClockParts(guessMs);
+    const desiredDayMs = Date.UTC(year, month - 1, day);
+    const [nyY, nyM, nyD] = ny.dateStr.split('-').map(Number);
+    const actualDayMs = Date.UTC(nyY, nyM - 1, nyD);
+    const dayDiffMinutes = Math.round((actualDayMs - desiredDayMs) / 60_000);
+    const minDiff = dayDiffMinutes + (ny.hour * 60 + ny.minute) - (hour * 60 + minute);
+    const secDiff = minDiff * 60 + (ny.second - second);
+    if (secDiff === 0) break;
+    guessMs -= secDiff * 1000;
+  }
+  return guessMs;
+}
+
 /** Parse a US OPRA OCC symbol such as SPY270115C00740000 or IWM270115P00265000. */
 export function parseOccSymbol(symbol) {
   const clean = String(symbol ?? '').trim().toUpperCase();
@@ -115,11 +220,12 @@ export function parseOccSymbol(symbol) {
   const year = 2000 + Number(yy);
   const month = Number(mm);
   const day = Number(dd);
-  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
-  const expiration = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-  // US equity options stop trading at 16:00 America/New_York (~21:00 UTC in winter EST).
-  const expiryMs = Date.UTC(year, month - 1, day, 21, 0, 0);
+  if (!isValidCalendarDate(year, month, day)) return null;
   const strike = Number(strikeRaw) / 1000;
+  if (!(strike > 0)) return null;
+  const expiration = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  const closeHour = NYSE_HALF_DAYS.has(expiration) ? 13 : 16;
+  const expiryMs = resolveNewYorkWallTimeUtcMs(year, month, day, closeHour, 0, 0);
   return {
     symbol: clean,
     venue: 'ALPACA_OPRA',
@@ -156,19 +262,27 @@ export function formatOccSymbol(underlying, expirationDateStr, optionType, strik
  */
 export function buildStandardFridayOccCandidates(underlying, spot, optionType = 'call', nowMs = Date.now()) {
   if (!(spot > 0)) return [];
-  const fridays = [];
+  const expiries = [];
   const baseDayMs = Math.floor(nowMs / 86_400_000) * 86_400_000;
   for (let d = 5; d <= 30; d++) {
     const dt = new Date(baseDayMs + d * 86_400_000);
     if (dt.getUTCDay() === 5) {
-      const dateStr = dt.toISOString().slice(0, 10);
-      if (!NYSE_HOLIDAYS.has(dateStr)) fridays.push(dateStr);
+      const friStr = dt.toISOString().slice(0, 10);
+      if (!NYSE_HOLIDAYS.has(friStr)) {
+        expiries.push(friStr);
+      } else {
+        const thuDt = new Date(baseDayMs + (d - 1) * 86_400_000);
+        const thuStr = thuDt.toISOString().slice(0, 10);
+        if (d - 1 >= 5 && !NYSE_HOLIDAYS.has(thuStr)) {
+          expiries.push(thuStr);
+        }
+      }
     }
   }
   const strikeStep = spot >= 400 ? 2 : spot >= 150 ? 1 : 0.5;
   const centerStrike = Math.round(spot / strikeStep) * strikeStep;
   const symbols = [];
-  for (const exp of fridays.slice(0, 2)) {
+  for (const exp of expiries.slice(0, 2)) {
     for (let offset = -2; offset <= 2; offset++) {
       const k = centerStrike + offset * strikeStep;
       if (k > 0) symbols.push(formatOccSymbol(underlying, exp, optionType, k));
@@ -187,6 +301,7 @@ export function parseDeribitSymbol(symbol) {
   if (!month) return null;
   const year = 2000 + Number(yyRaw);
   const day = Number(dayRaw);
+  if (!isValidCalendarDate(year, month, day)) return null;
   const expiration = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
   // Deribit options expire at 08:00:00 UTC on expiration date.
   const expiryMs = Date.UTC(year, month - 1, day, 8, 0, 0);
@@ -252,62 +367,110 @@ export function isNyseBusinessDay(dateStr, weekday) {
   return true;
 }
 
+export function getNyseSessionCloseMinutes(dateStr) {
+  return NYSE_HALF_DAYS.has(dateStr) ? 13 * 60 : 16 * 60;
+}
+
+function isVenueClockRegularOpen(clockDoc) {
+  if (!clockDoc?.classes || !Array.isArray(clockDoc.classes)) return true;
+  const optCls = clockDoc.classes.find((c) => c.asset_class === 'option');
+  if (optCls && optCls.open === false) return false;
+  const stockCls = clockDoc.classes.find((c) => c.asset_class === 'stock');
+  if (stockCls && (stockCls.session !== 'regular' || stockCls.open === false)) {
+    return false;
+  }
+  return true;
+}
+
 /**
- * Mandatory NYSE regular-session entry guard (`09:45-15:45 America/New_York`, Mon-Fri, non-holiday).
- * Skips 09:30-09:45 ET opening chop and stops new entries 15m before close.
+ * Mandatory NYSE regular-session entry guard (`09:45` to `close - 15m` America/New_York, Mon-Fri, non-holiday).
+ * Skips 09:30-09:45 ET opening chop and cuts off new entries 15m before regular or half-day close.
  */
 export function isNyseRegularEntryWindow(nowMs = Date.now(), clockDoc = null) {
-  if (clockDoc?.classes && Array.isArray(clockDoc.classes)) {
-    const stockCls = clockDoc.classes.find((c) => c.asset_class === 'stock');
-    if (stockCls && (stockCls.session !== 'regular' || stockCls.open === false)) {
-      return false;
-    }
-  }
+  if (!isVenueClockRegularOpen(clockDoc)) return false;
   const ny = getNewYorkClockParts(nowMs);
   if (!isNyseBusinessDay(ny.dateStr, ny.weekday)) return false;
-  // 09:45 = 585 mins, 15:45 = 945 mins
-  return ny.minutesOfDay >= 9 * 60 + 45 && ny.minutesOfDay <= 15 * 60 + 45;
+  const closeMin = getNyseSessionCloseMinutes(ny.dateStr);
+  return ny.minutesOfDay >= 9 * 60 + 45 && ny.minutesOfDay < closeMin - 15;
 }
 
 /**
- * Mandatory NYSE End-of-Day 100% cash flatten window (`15:48-15:58 America/New_York`, Mon-Fri, non-holiday).
- * Guarantees 0.00% overnight gap risk across every NYSE close.
+ * Entry-order cancellation cutoff (`>= 15:45 ET` on regular session, `>= 12:45 ET` on half-days).
+ */
+export function isNyseEntryCancelCutoff(nowMs = Date.now(), clockDoc = null) {
+  if (!isVenueClockRegularOpen(clockDoc)) return true;
+  const ny = getNewYorkClockParts(nowMs);
+  if (!isNyseBusinessDay(ny.dateStr, ny.weekday)) return true;
+  const closeMin = getNyseSessionCloseMinutes(ny.dateStr);
+  return ny.minutesOfDay >= closeMin - 15;
+}
+
+/**
+ * Mandatory NYSE End-of-Day 100% cash flatten window (`close - 12m` to `close - 2m`, i.e., `15:48-15:58 ET`).
  */
 export function isNyseEodFlattenWindow(nowMs = Date.now(), clockDoc = null) {
-  if (clockDoc?.classes && Array.isArray(clockDoc.classes)) {
-    const stockCls = clockDoc.classes.find((c) => c.asset_class === 'stock');
-    if (stockCls && (stockCls.session !== 'regular' || stockCls.open === false)) {
-      return false;
-    }
-  }
+  if (!isVenueClockRegularOpen(clockDoc)) return false;
   const ny = getNewYorkClockParts(nowMs);
   if (!isNyseBusinessDay(ny.dateStr, ny.weekday)) return false;
-  return ny.minutesOfDay >= 15 * 60 + 48 && ny.minutesOfDay <= 15 * 60 + 58;
+  const closeMin = getNyseSessionCloseMinutes(ny.dateStr);
+  return ny.minutesOfDay >= closeMin - 12 && ny.minutesOfDay <= closeMin - 2;
 }
 
 /**
- * Regular-session exit window (`09:33-15:58 America/New_York`) so open US listed options
- * can always close cleanly inside regular trading hours before 16:00 ET.
+ * Residual EOD escalation window (`close - 5m` to `close - 1m`, i.e., `15:55-15:59 ET`):
+ * escalates any remaining open option contracts to a tightly bounded marketable sell limit.
+ */
+export function isNyseEodEscalationWindow(nowMs = Date.now(), clockDoc = null) {
+  if (!isVenueClockRegularOpen(clockDoc)) return false;
+  const ny = getNewYorkClockParts(nowMs);
+  if (!isNyseBusinessDay(ny.dateStr, ny.weekday)) return false;
+  const closeMin = getNyseSessionCloseMinutes(ny.dateStr);
+  return ny.minutesOfDay >= closeMin - 5 && ny.minutesOfDay <= closeMin - 1;
+}
+
+/**
+ * Final pre-close flat reconciliation check (`15:58-16:00 ET` on regular day).
+ */
+export function isNyseFlatReconciliationWindow(nowMs = Date.now()) {
+  const ny = getNewYorkClockParts(nowMs);
+  if (!isNyseBusinessDay(ny.dateStr, ny.weekday)) return false;
+  const closeMin = getNyseSessionCloseMinutes(ny.dateStr);
+  return ny.minutesOfDay >= closeMin - 2 && ny.minutesOfDay < closeMin;
+}
+
+/**
+ * Regular-session exit window (`09:31` to `close - 1m` America/New_York) so open US listed options
+ * can always close cleanly inside regular trading hours before close.
  */
 export function isNyseRegularExitWindow(nowMs = Date.now(), clockDoc = null) {
-  if (clockDoc?.classes && Array.isArray(clockDoc.classes)) {
-    const stockCls = clockDoc.classes.find((c) => c.asset_class === 'stock');
-    if (stockCls && (stockCls.session !== 'regular' || stockCls.open === false)) {
-      return false;
-    }
-  }
+  if (!isVenueClockRegularOpen(clockDoc)) return false;
   const ny = getNewYorkClockParts(nowMs);
   if (!isNyseBusinessDay(ny.dateStr, ny.weekday)) return false;
-  return ny.minutesOfDay >= 9 * 60 + 33 && ny.minutesOfDay <= 15 * 60 + 58;
+  const closeMin = getNyseSessionCloseMinutes(ny.dateStr);
+  return ny.minutesOfDay >= 9 * 60 + 31 && ny.minutesOfDay <= closeMin - 1;
 }
 
 /**
- * Maps any timestamp to its active NYSE trading-day split key (rolling forward after 16:00 ET or over weekends/holidays).
+ * Resolve the actual New York trading-session calendar date (`YYYY-MM-DD`) when inside a business day,
+ * distinct from the 5 race scoring split dates.
+ */
+export function resolveNyseTradingSessionDate(nowMs = Date.now()) {
+  const ny = getNewYorkClockParts(nowMs);
+  return {
+    dateStr: ny.dateStr,
+    isBusinessDay: isNyseBusinessDay(ny.dateStr, ny.weekday),
+    isHalfDay: NYSE_HALF_DAYS.has(ny.dateStr),
+    closeMinutes: getNyseSessionCloseMinutes(ny.dateStr),
+  };
+}
+
+/**
+ * Maps any timestamp to its active NYSE race scoring split key (rolling forward after session close or over weekends/holidays).
  */
 export function resolveNyseSplitKey(nowMs = Date.now()) {
   const ny = getNewYorkClockParts(nowMs);
-  // After 16:00 ET on a trading day, PnL accrues into the next NYSE trading-day split.
-  const probeDateStr = ny.minutesOfDay >= 16 * 60 ? nextCalendarDate(ny.dateStr) : ny.dateStr;
+  const closeMin = getNyseSessionCloseMinutes(ny.dateStr);
+  const probeDateStr = ny.minutesOfDay >= closeMin ? nextCalendarDate(ny.dateStr) : ny.dateStr;
   for (const split of RACE_NYSE_SPLITS) {
     if (split >= probeDateStr) return split;
   }
