@@ -282,11 +282,12 @@ export function evaluatePositionExit({
   }
 
   // 6. Tight -11% Option Premium / Underlying Trend-Break Stop (plus immediate -16% catastrophic guard)
-  if (entryMid > 0 && midToEntryMidMult <= (cfg.immediateCatastrophicMidMult ?? 0.84)) {
+  const worstOptionMult = Math.min(midToEntryMidMult, bidToAskMult);
+  if (entryAsk > 0 && worstOptionMult <= (cfg.immediateCatastrophicMidMult ?? 0.84)) {
     return {
       shouldExit: true,
       urgentEod: false,
-      reason: `catastrophic_option_stop_${((midToEntryMidMult - 1) * 100).toFixed(2)}pct`,
+      reason: `catastrophic_option_stop_${((worstOptionMult - 1) * 100).toFixed(2)}pct`,
       pnlPct: bidToAskMult - 1,
       midPnlPct: midToEntryMidMult - 1,
       updatedMeta,
@@ -294,11 +295,11 @@ export function evaluatePositionExit({
   }
 
   if (heldMinutes >= cfg.minHoldMinutesForStop) {
-    if (entryMid > 0 && midToEntryMidMult <= cfg.midThesisStopMult) {
+    if (entryAsk > 0 && worstOptionMult <= cfg.midThesisStopMult) {
       return {
         shouldExit: true,
         urgentEod: false,
-        reason: `option_stop_11pct_${((midToEntryMidMult - 1) * 100).toFixed(2)}pct`,
+        reason: `option_stop_11pct_${((worstOptionMult - 1) * 100).toFixed(2)}pct`,
         pnlPct: bidToAskMult - 1,
         midPnlPct: midToEntryMidMult - 1,
         updatedMeta,
